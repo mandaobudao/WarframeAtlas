@@ -11,7 +11,7 @@ import re
 import unicodedata
 
 from .catalog import normalize
-from .matcher import merge_name_lines
+from .matcher import merge_name_lines, _suffix_only
 
 MASTERED_WORDS = ("最高等级", "最等级", "高等级")
 UNRANKED_WORDS = ("无等级", "无等級")
@@ -191,6 +191,63 @@ def _quantity(line):
 RELIC_GRADE_WORDS = (("完整", "完整"), ("优良", "优良"), ("无瑕", "无瑕"),
                      ("无暇", "无瑕"), ("光辉", "光辉"))
 
+# 圣装战甲 / 守护的这三类部件在仓库里只会以“设计图”形式出现（成品是铸造产物，不进仓库）
+WARFRAME_COMPONENT_WORDS = ("机体", "系统", "头部神经光元")
+
+
+def _compact_text(text):
+    return re.sub(r"[\s·|｜]", "", text or "")
+
+
+def _needs_blueprint_suffix(item):
+    """匹配到的是不是“本应带设计图后缀”的圣装战甲成品部件。
+
+    如果 OCR 把“设计图”漏读或拆到下一行没拼上，文字会先匹配到这个成品部件；
+    此时不能把它记进图鉴，而要尝试找回同一张卡片的设计图后缀行。
+    """
+    if (item.get("cat") or "") != "部件":
+        return False
+    zh = item.get("zh") or ""
+    if not zh.startswith("圣装"):
+        return False
+    if "设计图" in zh or "蓝图" in zh:
+        return False
+    return zh.replace(" ", "").endswith(WARFRAME_COMPONENT_WORDS)
+
+
+def _find_blueprint_suffix_line(box, merged_lines, used):
+    """在合并后的行里找紧邻这张卡片、且还没被用掉的“设计图 / 蓝图”后缀行。"""
+    x, y, w, h = box
+    best, best_score = None, None
+    for idx, other in enumerate(merged_lines):
+        if idx in used:
+            continue
+        text = other.get("text") or ""
+        compact = _compact_text(text)
+        if not any(word in compact for word in ("设计图", "蓝图", "图纸")):
+            continue
+        if compact not in ("设计图", "蓝图", "图纸") and not _suffix_only(text):
+            continue
+        ob = other.get("box")
+        if not ob:
+            continue
+        ox, oy, ow, oh = ob
+        vgap = oy - (y + h)
+        overlap = min(x + w, ox + ow) - max(x, ox)
+        below = -10 <= vgap <= max(96, h * 2.5) and overlap >= min(w, ow) * 0.12
+        hgap = ox - (x + w)
+        same_line = abs((oy + oh / 2.0) - (y + h / 2.0)) <= max(6, min(h, oh) * 0.6)
+        side = same_line and -6 <= hgap <= max(120, w * 0.6)
+        score = None
+        if below:
+            score = max(0, vgap) + abs((x + w / 2.0) - (ox + ow / 2.0)) * 0.2
+        if side:
+            s2 = max(0, hgap) + 5
+            score = s2 if score is None else min(score, s2)
+        if score is not None and (best_score is None or score < best_score):
+            best, best_score = idx, score
+    return best
+
 
 def _split_relic_grade(text):
     """从一行文字里分离遗物精炼等级（完整/优良/无瑕/光辉）。"""
@@ -235,14 +292,38 @@ def parse_inventory(lines, matcher):
 
     results = {}
     relic_rows = []
-    for line in merge_name_lines(name_lines):
+    merged_lines = merge_name_lines(name_lines)
+    used_suffix = set()
+    for index, line in enumerate(merged_lines):
+        if index in used_suffix:
+            continue
         box = line.get("box")
         if not box:
             continue
-        match = matcher.match_line(line.get("text") or "", box, accept=_is_scan)
+        text = line.get("text") or ""
+        match = matcher.match_line(text, box, accept=_is_scan)
         if not match or match.item.get("cat") not in RECORD_CATS:
             continue
         item = match.item
+        compact = _compact_text(text)
+        if _needs_blueprint_suffix(item) and "设计图" not in compact and "蓝图" not in compact:
+            # 圣装战甲的 机体 / 系统 / 头部神经光元 在仓库里只以设计图形式存在；
+            # 这里匹配到成品部件，说明“设计图”后缀被 OCR 拆走了。
+            # 先尝试把紧邻的独立“设计图”行拼回来，拼不上就跳过，宁可不记也不记错。
+            sup = _find_blueprint_suffix_line(box, merged_lines, used_suffix)
+            fixed = None
+            if sup is not None:
+                suffix_text = (merged_lines[sup].get("text") or "").strip()
+                new_match = matcher.match_line(f"{text} {suffix_text}", box, accept=_is_scan)
+                if (new_match is not None and new_match.item.get("cat") == "部件"
+                        and ("设计图" in (new_match.item.get("zh") or "")
+                             or "Blueprint" in (new_match.item.get("uid") or ""))):
+                    match = new_match
+                    item = new_match.item
+                    used_suffix.add(sup)
+                    fixed = item
+            if fixed is None:
+                continue
         extra_via = ""
         if item.get("cat") in MASTERABLE_CATS:
             # 仓库模式不会产出战甲/武器本体；如果只匹配到本体名，说明名称还没读全
