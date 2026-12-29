@@ -1460,13 +1460,14 @@ class App:
         self._show_part_drops(components[0] if components else item)
 
     def _show_part_drops(self, part):
-        """设计图显示掉落来源；已铸造部件只显示本地数量；圣装部件显示母体精通状态。"""
+        """显示选中组件 / 物品的获取方式：遗物（核桃）掉落、直接掉落或获取说明。"""
         view = self.drop_view
         view.configure(state="normal")
         view.delete("1.0", "end")
         view.insert("end", f"{part.get('zh') or '获取方式'}\n", "h2")
         is_blueprint = "设计图" in (part.get("zh") or "") or "Blueprint" in (part.get("uid") or "")
         is_part = part.get("cat") == "部件"
+        drops = part.get("drops") or []
         if is_part:
             status = self.effective_status(part)
             raw_status = self.state.get_status(part["id"])
@@ -1484,12 +1485,13 @@ class App:
                 view.insert("end", "状态：未获得\n", "muted")
             quantity = self.state.get_quantity(part["id"])
             view.insert("end", f"本地数量：× {quantity}\n", "ok" if quantity else "muted")
-        if not is_blueprint and is_part:
+        # 圣装部件（枪管、枪托、枪机、机体、头部神经光元、连接器等）是从虚空遗物开出来的，
+        # 不能当成“已铸造的部件”；只有既不是设计图、又没有掉落数据的普通部件才是铸造获得
+        if not is_blueprint and is_part and not drops and not is_prime_part(part):
             view.insert("end", "这是已铸造的部件，不通过掉落获得。\n", "muted")
             view.configure(state="disabled")
             view.yview_moveto(0)
             return
-        drops = part.get("drops") or []
         relics = [d for d in drops if d.get("type") == "relic"]
         others = [d for d in drops if d.get("type") != "relic"]
         if others:
