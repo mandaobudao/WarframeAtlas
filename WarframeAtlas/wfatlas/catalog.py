@@ -1,0 +1,367 @@
+"""离线图鉴目录：加载、索引、检索。"""
+
+import json
+import os
+import re
+import unicodedata
+
+from . import config
+
+PRIME_PREFIX = "圣装"
+PART_PRIME_CAT = "圣装部件"
+PART_NORMAL_CAT = "普通部件"
+# 可以判定“部件跟随母体精通”的分类
+MASTER_PARENT_CATS = {"战甲", "主武器", "副武器", "近战武器", "武器", "守护",
+                      "守护武器", "曲翼", "曲翼枪械", "曲翼近战"}
+
+
+def is_prime_part(item):
+    """圣装部件：分类为部件且名称以“圣装”开头。"""
+    return (item.get("cat") == "部件"
+            and (item.get("zh") or "").startswith(PRIME_PREFIX))
+
+
+def display_cat(item):
+    """界面展示分类：把部件拆成“普通部件 / 圣装部件”两个独立列表。"""
+    if item.get("cat") != "部件":
+        return item.get("cat") or ""
+    return PART_PRIME_CAT if is_prime_part(item) else PART_NORMAL_CAT
+
+# OCR 常见形近字：比对前统一，避免“冰凇”被读成“冰松”就匹配不上
+CONFUSABLE = {"凇": "松", "恶": "噩", "量": "噩", "覃": "蕈", "茸": "蕈", "茹": "菇",
+              "菈": "拉"}
+
+
+def group_prime(items):
+    """同名普通条目在前、圣装条目紧随其后；其余条目保持原有先后顺序。"""
+    groups = {}
+    order = []
+    for item in items:
+        name = item.get("zh") or item.get("en") or ""
+        base = name[len(PRIME_PREFIX):].strip() if name.startswith(PRIME_PREFIX) else name
+        key = (item.get("cat"), base)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+    result = []
+    for key in order:
+        group = groups[key]
+        if len(group) > 1:
+            ordinary = [it for it in group if not (it.get("zh") or "").startswith(PRIME_PREFIX)]
+            prime = [it for it in group if (it.get("zh") or "").startswith(PRIME_PREFIX)]
+            group = ordinary + prime
+        result.extend(group)
+    return result
+
+
+def normalize(text):
+    """统一全角/半角、去空格与标点，用于 OCR 文本与条目名比对。"""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = text.lower()
+    out = []
+    for ch in text:
+        ch = CONFUSABLE.get(ch, ch)
+        if ch.isalnum() or "\u4e00" <= ch <= "\u9fff":
+            out.append(ch)
+    return "".join(out)
+
+
+class Catalog:
+    def __init__(self, path=None):
+        self.path = path or config.active_catalog_path()
+        self.items = []
+        self.by_id = {}
+        self.by_cat = {}
+        self.name_index = {}
+        self.meta = {}
+        self._component_cache = {}
+        self.load()
+
+    def load(self):
+        with open(self.path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        self.meta = {
+            "count": payload.get("count"),
+            "gameVersion": payload.get("gameVersion"),
+            "generated": payload.get("generated"),
+            "source": payload.get("source"),
+        }
+        self.items = payload.get("items", [])
+        self.items = [it for it in self.items if not self._is_noise(it)]
+        self._merge_icons()
+        self._ensure_frames()
+        self.by_id = {it["id"]: it for it in self.items}
+        self.by_cat = {}
+        self.name_index = {}
+        self.relic_by_name = {}
+        self._component_cache = {}
+        self._parent_index = None
+        for it in self.items:
+            self.by_cat.setdefault(it["cat"], []).append(it)
+            for field in ("zh", "en"):
+                key = normalize(it.get(field))
+                if key:
+                    self.name_index.setdefault(key, []).append(it)
+            if it.get("cat") == "遗物":
+                self.relic_by_name.setdefault(it.get("zh") or "", it)
+        self._load_custom_items()
+
+    @staticmethod
+    def _is_noise(item):
+        """过滤语言表里混进来的“九的”这类配方残片。"""
+        name = (item.get("zh") or "").strip()
+        uid = item.get("uid") or ""
+        if "/Recipes/" in uid and name.endswith("的") and len(name) <= 3:
+            return True
+        return False
+
+    def _ensure_frames(self):
+        """公开数据缺少部分战甲本体时，用其“机体 设计图”反推补上母体条目。"""
+        known = set()
+        for it in self.items:
+            for field in ("zh", "en"):
+                key = normalize(it.get(field))
+                if key:
+                    known.add(key)
+        suffix = "机体 设计图"
+        extra = []
+        for it in self.items:
+            if it.get("cat") != "部件":
+                continue
+            name = it.get("zh") or ""
+            if not name.endswith(suffix):
+                continue
+            base = name[:-len(suffix)].strip()
+            key = normalize(base)
+            if not base or not key or key in known:
+                continue
+            uid = (it.get("uid") or "").replace("ChassisBlueprint", "")
+            if self._is_noise({"zh": base, "uid": uid}):
+                continue
+            extra.append({
+                "id": uid or f"frame:{base}",
+                "uid": uid,
+                "zh": base,
+                "en": base,
+                "cat": "战甲",
+                "masterable": True,
+                "drops": [],
+                "how": ["该战甲由公开数据中的部件设计图合成。"],
+            })
+            known.add(key)
+        if extra:
+            self.items.extend(extra)
+
+    def _load_custom_items(self):
+        """加载用户截图中识别到、但公开数据未收录的国服特有物品。"""
+        path = os.path.join(os.path.dirname(self.path), "custom_items.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                names = json.load(f)
+        except Exception:
+            return
+        if not names:
+            return
+        for raw in names or []:
+            if isinstance(raw, str):
+                name, desc, how = raw.strip(), "", ""
+            elif isinstance(raw, dict):
+                name = str(raw.get("name") or "").strip()
+                desc = str(raw.get("desc") or "")
+                how = str(raw.get("how") or "")
+            else:
+                continue
+            item_id = "custom:" + name
+            if not name or item_id in self.by_id:
+                continue
+            entry = {
+                "id": item_id,
+                "uid": "",
+                "zh": name,
+                "en": name,
+                "cat": str(raw.get("cat") or "未收录"),
+                "masterable": False,
+                "desc": desc,
+                "drops": [],
+                "how": [how] if how else ["国服公开数据未收录，可点击详情里的“编辑介绍与获取方式”补充。"],
+                "img": "",
+                "region": str(raw.get("region") or ""),
+            }
+            self.items.append(entry)
+            self.by_id[item_id] = entry
+            self.by_cat.setdefault(entry["cat"], []).append(entry)
+            key = normalize(name)
+            if key:
+                self.name_index.setdefault(key, []).append(entry)
+
+    def _merge_icons(self):
+        """把公开 CDN 的物品图片地址并入条目（仅保存网址，图片按需下载）。"""
+        path = os.path.join(config.ASSET_DIR, "icons.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                mapping = json.load(f)
+        except Exception:
+            return
+        for it in self.items:
+            url = mapping.get(it.get("uid") or it.get("id"))
+            if url:
+                it["img"] = url
+        self._relic_icon_fallback()
+
+    def _relic_icon_fallback(self):
+        """遗物按古纪/前纪/中纪/后纪共用同一张图，缺图时借用同系列已有图片。"""
+        by_series = {}
+        for it in self.items:
+            if it.get("cat") != "遗物" or not it.get("img"):
+                continue
+            series = self._relic_series(it.get("zh") or "")
+            if series:
+                by_series.setdefault(series, it["img"])
+        for it in self.items:
+            if it.get("cat") != "遗物" or it.get("img"):
+                continue
+            series = self._relic_series(it.get("zh") or "")
+            if series and series in by_series:
+                it["img"] = by_series[series]
+
+    @staticmethod
+    def _relic_series(name):
+        for series in ("古纪", "前纪", "中纪", "后纪", "安魂", "无瑕"):
+            if name.startswith(series):
+                return series
+        return ""
+
+    def categories(self):
+        order = ["战甲", "主武器", "副武器", "近战武器", "守护", "守护武器", "曲翼",
+                 "曲翼枪械", "曲翼近战", "同伴", "赋能", "MOD", "资源", "道具"]
+        known = [c for c in order if c in self.by_cat]
+        extra = sorted(c for c in self.by_cat
+                       if c not in order and c not in {"部件", PART_PRIME_CAT, PART_NORMAL_CAT})
+        out = known + extra
+        if "部件" in self.by_cat:
+            out.extend([PART_NORMAL_CAT, PART_PRIME_CAT])
+        return out
+
+    def get(self, item_id):
+        return self.by_id.get(item_id)
+
+    def _ensure_parent_index(self):
+        """按名称前缀索引可精通母体，用于补齐没有 linkKey 的部件归属。"""
+        if getattr(self, "_parent_index", None) is not None:
+            return
+        entries = []
+        for it in self.items:
+            if it.get("cat") not in MASTER_PARENT_CATS:
+                continue
+            key = normalize(it.get("zh"))
+            if len(key) >= 2:
+                entries.append((key, it))
+        entries.sort(key=lambda pair: -len(pair[0]))
+        self._parent_index = entries
+
+    def parent_of(self, item):
+        """部件对应的母体条目；找不到返回 None。"""
+        if not item:
+            return None
+        key = item.get("linkKey")
+        parent = self.by_id.get(key) if key else None
+        if parent and parent.get("cat") in MASTER_PARENT_CATS:
+            return parent
+        if item.get("cat") != "部件":
+            return None
+        self._ensure_parent_index()
+        name = normalize(item.get("zh"))
+        if len(name) < 3:
+            return None
+        for base, candidate in self._parent_index:
+            if name.startswith(base):
+                return candidate
+        return None
+
+    def components_for(self, item):
+        """返回母体对应的主蓝图、部件蓝图与已铸造部件，按条目 ID 去重。"""
+        if not item or item.get("cat") not in {"战甲", "主武器", "副武器", "近战武器", "守护"}:
+            return []
+        item_id = item["id"]
+        if item_id in self._component_cache:
+            return self._component_cache[item_id]
+
+        found = {}
+
+        frame_part_tails = ("Helmet", "Chassis", "Systems")
+
+        def is_real_part(part):
+            """战甲只保留头部、机体、系统及其设计图和总蓝图，排除印记、标志等信标条目。"""
+            if item.get("cat") != "战甲":
+                return True
+            uid = part.get("uid") or ""
+            if "/WarframeRecipes/" not in uid:
+                return True
+            tail = uid.rsplit("/", 1)[-1]
+            base = tail
+            for suffix in ("Blueprint", "Component"):
+                if base.endswith(suffix):
+                    base = base[: -len(suffix)]
+                    break
+            if any(base.endswith(key) for key in frame_part_tails):
+                return True
+            return tail.endswith("Blueprint") and part.get("linkKey") == item_id
+
+        def add(part):
+            if part and part.get("cat") == "部件" and part["id"] != item_id and is_real_part(part):
+                found[part["id"]] = part
+
+        parts = self.by_cat.get("部件", [])
+        # 公开数据里的主蓝图关联最可靠，同时带出它声明的合成组件。
+        for part in parts:
+            if part.get("linkKey") == item_id:
+                add(part)
+                for component_id in part.get("components") or []:
+                    add(self.by_id.get(component_id))
+
+        # 普通战甲没有总蓝图关联，用国服母体名补齐头部、机体、系统及对应设计图。
+        prefix = normalize(item.get("zh"))
+        if prefix:
+            for part in parts:
+                if normalize(part.get("zh")).startswith(prefix):
+                    add(part)
+
+        def sort_key(part):
+            if part.get("linkKey") == item_id:
+                group = 0
+            elif "设计图" in (part.get("zh") or ""):
+                group = 1
+            else:
+                group = 2
+            name = part.get("zh") or ""
+            order = ("头部", "机体", "系统", "外壳", "枪管", "枪机", "枪托", "连接器", "刀刃", "握柄")
+            rank = next((i for i, word in enumerate(order) if word in name), len(order))
+            return group, rank, name
+
+        result = sorted(found.values(), key=sort_key)
+        self._component_cache[item_id] = result
+        return result
+
+    def search(self, keyword, cat=None):
+        keyword = (keyword or "").strip()
+        if cat == PART_PRIME_CAT:
+            pool = [it for it in self.by_cat.get("部件", []) if is_prime_part(it)]
+        elif cat == PART_NORMAL_CAT:
+            pool = [it for it in self.by_cat.get("部件", []) if not is_prime_part(it)]
+        elif cat:
+            pool = self.by_cat.get(cat, [])
+        else:
+            pool = self.items
+        if not keyword:
+            return group_prime(pool)
+        key = normalize(keyword)
+        result = [it for it in pool if key in normalize(it.get("zh")) or key in normalize(it.get("en"))]
+        return group_prime(result)
+
+    def short_name(self, item):
+        """用于覆盖层显示的精简名。"""
+        name = item.get("zh") or item.get("en") or ""
+        return re.sub(r"\s+", " ", name).strip()

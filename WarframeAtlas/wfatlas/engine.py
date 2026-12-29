@@ -1,0 +1,720 @@
+"""识别引擎：定时截图 → OCR → 名称匹配 → 生成标注数据。
+
+运行在独立后台线程，所有结果通过队列交给界面线程渲染。
+全程只读取屏幕像素与本地文件，不改动任何游戏数据。
+"""
+
+import queue
+import threading
+import time
+
+from . import auto_scroll, capture, logutil
+from .iconmatch import IconTemplates
+from .matcher import Matcher, merge_name_lines
+from .ocr import OcrRunner
+from .state import STATUS_MASTERED, STATUS_OWNED, STATUS_UNKNOWN
+
+
+class ScanResult:
+    def __init__(self):
+        self.ok = False
+        self.message = ""
+        self.matches = []
+        self.unmatched = []
+        self.labels = []
+        self.region = None
+        self.ocr_lines = 0
+        self.capture_ms = 0.0
+        self.ocr_ms = 0.0
+        self.match_ms = 0.0
+        self.total_ms = 0.0
+        self.engine_name = ""
+        self.icon_hits = 0
+        self.timestamp = time.time()
+        self.hwnd = None
+        self.signature = None
+        self.auto_scroll_enabled = False
+        self.scroll_note = ""
+        self.cached = False
+        self.groups = []
+
+
+class RecognitionEngine(threading.Thread):
+    def __init__(self, settings, catalog, state, on_auto_mark=None):
+        super().__init__(daemon=True)
+        self.settings = settings
+        self.catalog = catalog
+        self.state = state
+        self.on_auto_mark = on_auto_mark
+        self.results = queue.Queue(maxsize=3)
+        self.running = threading.Event()
+        self.enabled = threading.Event()
+        self._stop = threading.Event()
+        self.matcher = Matcher(catalog, float(settings.get("match_threshold", 0.86)))
+        self.icons = IconTemplates()
+        self.icon_lib = None  # 由主界面注入公开图标哈希库，用于暗卡图标补充
+        self.ocr = OcrRunner(settings)
+        self.last_detect_at = 0.0
+        self.warned = False
+        self.scan_count = 0
+        self.last_result = None
+        self.screen_mode = ("inventory" if settings.get("recognition_mode") == "inventory"
+                            else "mastery")
+        # 界面处理完一屏结果后通知引擎，确保先显示识别结果再滚动
+        self._display_ack = threading.Event()
+        # 自动巡检：识别完一屏才滚动一屏，绝不先滚动再识别
+        self.auto_scroll = threading.Event()
+        self._scroll_method = None
+        self._scroll_switched = False
+        self._scroll_stuck = 0
+        self._scroll_last_sig = None
+        self._scroll_note = ""
+        self._scroll_screens = 0
+        self._scroll_seen = set()
+        self._scroll_idle = 0
+        self._scroll_empty = 0
+        # 自动滚动是否真的滚到了底部：只有滚到底的整轮扫描才算“仓库快照”
+        self.reached_bottom = False
+        # 画面未变化时直接复用上次识别结果，避免对同一屏反复跑 OCR
+        self._last_scan_sig = None
+        self._last_scan_at = 0.0
+        self._last_scan_payload = None
+        self._last_scan_mode = ""
+
+    # ---- 控制 ----
+    def start_engine(self):
+        if not self.is_alive():
+            self.start()
+
+    def toggle(self):
+        if self.enabled.is_set():
+            self.disable()
+            return False
+        self.enable()
+        return True
+
+    def enable(self):
+        self.last_detect_at = time.time()
+        self.warned = False
+        self.reached_bottom = False
+        self.screen_mode = ("inventory" if self.settings.get("recognition_mode") == "inventory"
+                            else "mastery")
+        self.enabled.set()
+
+    def set_screen_mode(self, mode):
+        """由核对窗右上角手动切换识别模式：精通模式 / 仓库模式。"""
+        self.screen_mode = "inventory" if mode == "inventory" else "mastery"
+        self._scroll_last_sig = None
+        self._scroll_stuck = 0
+        self._scroll_seen = set()
+        self._scroll_empty = 0
+        self.reached_bottom = False
+        logutil.log(f"识别模式切换为 {self.screen_mode}")
+
+    def notify_displayed(self):
+        """界面线程处理完一屏结果后调用，通知引擎可以开始计时滚动。"""
+        self._display_ack.set()
+
+    def disable(self):
+        self.enabled.clear()
+        self.auto_scroll.clear()
+
+    @property
+    def is_enabled(self):
+        return self.enabled.is_set()
+
+    def shutdown(self):
+        self._stop.set()
+        self.enabled.clear()
+
+    def reload_matcher(self):
+        self.matcher = Matcher(self.catalog, float(self.settings.get("match_threshold", 0.86)))
+
+    # ---- 自动巡检（识别完一屏 → 再滚一屏） ----
+    def start_auto_scroll(self, method=None):
+        """开启自动滚动：每轮先识别当前屏，识别结果入清单后才向下滚动一屏。"""
+        self._scroll_method = method or self.settings.get("scroll_method", "wheel")
+        self._scroll_switched = False
+        self._scroll_stuck = 0
+        self._scroll_last_sig = None
+        self._scroll_note = ""
+        self._scroll_screens = 0
+        self._scroll_seen = set()
+        self._scroll_idle = 0
+        self._scroll_empty = 0
+        self.reached_bottom = False
+        if self.screen_mode not in ("mastery", "inventory"):
+            self.screen_mode = ("inventory" if self.settings.get("recognition_mode") == "inventory"
+                                else "mastery")
+        self.auto_scroll.set()
+        logutil.log(f"自动滚动开启 method={self._scroll_method} mode={self.screen_mode}")
+
+    def stop_auto_scroll(self, note=""):
+        if note:
+            self._scroll_note = note
+        self.auto_scroll.clear()
+
+    @property
+    def auto_scrolling(self):
+        return self.auto_scroll.is_set()
+
+    def _after_scan_scroll(self, result):
+        """滚动必须在 OCR 与名称匹配全部结束之后执行，避免半屏翻页导致漏识别。
+
+        结束条件：滚过一屏之后识别出来的还是之前那些物品，说明仓库已经到底，
+        自动滚动自行关闭，采集保持开启，由用户自己按采集快捷键结束。
+        """
+        # 先等界面把这一屏的结果真正显示出来（清单累积、浮层刷新），再开始等待与滚动，
+        # 否则第一屏识别较慢时会让人感觉还没识别完就滚走了
+        if not self._display_ack.wait(4.0):
+            logutil.log("自动滚动：等待界面显示本屏结果超时，已继续")
+        self._scroll_screens += 1
+        # 当前这屏没识别到任何内容时先保持不动重试，绝不在没识别完当前屏时就开始滚动
+        if not result.ok and not result.matches and not result.labels:
+            self._scroll_empty += 1
+            if self._scroll_empty <= 2:
+                self._scroll_note = "本屏还没有识别结果，保持画面不动重试…"
+                logutil.log(f"自动滚动：第 {self._scroll_empty} 次未识别到内容，暂不滚动")
+                return
+            logutil.log("自动滚动：本屏连续 3 次未识别到内容，继续尝试滚动")
+        else:
+            self._scroll_empty = 0
+        sig = result.signature
+        if sig is not None and self._similar(sig, self._scroll_last_sig):
+            self._scroll_stuck += 1
+        else:
+            self._scroll_stuck = 0
+        self._scroll_last_sig = sig
+
+        ids = {r["item"]["id"] for r in (result.matches or [])
+               if isinstance(r, dict) and isinstance(r.get("item"), dict)}
+        fresh = ids - self._scroll_seen
+        self._scroll_seen |= ids
+
+        if not result.hwnd:
+            self.auto_scroll.clear()
+            self._scroll_note = "未找到游戏窗口，自动滚动已关闭"
+            logutil.log("自动滚动停止：未找到游戏窗口")
+            return
+
+        # 连续多屏画面都没变化才判定到底；不依据“有没有新物品”，
+        # 暗卡没识别出来也照样继续往下滚。
+        if self._scroll_stuck >= 3:
+            self.auto_scroll.clear()
+            self.reached_bottom = True
+            self._scroll_note = "画面连续 3 屏没有变化，已滚动到底部，自动滚动已关闭"
+            logutil.log(f"自动滚动停止：连续 3 屏画面无变化，共 {self._scroll_screens} 屏")
+            return
+
+        # 画面一屏没动，就改用前台真实滚轮（把鼠标临时移过去再立刻还原）再试
+        method = "wheel_cursor" if self._scroll_stuck >= 1 else (self._scroll_method or "wheel")
+        pause = float(self.settings.get("scroll_pause", 0.5))
+        if self._scroll_screens == 1:
+            # 第一屏多留一点时间，确认用户能看清第一屏已经识别完成
+            pause = max(pause, 1.2)
+        time.sleep(pause)
+        # 每次最多滚 2 格：一格约半行，两格约一行，保证上下屏有大量重叠，不会跳过整行
+        raw_notches = int(self.settings.get("scroll_notches", -2) or -2)
+        notches = -min(2, max(1, abs(raw_notches)))
+        ok = auto_scroll.advance(result.hwnd, method, notches)
+        logutil.log(f"第 {self._scroll_screens} 屏识别 {len(ids)} 项（新增 {len(fresh)}），"
+                    f"滚动 method={method} notches={notches} 结果={ok}")
+        if not ok:
+            self.auto_scroll.clear()
+            self._scroll_note = "滚动发送失败，自动滚动已关闭"
+            return
+        time.sleep(float(self.settings.get("scroll_settle", 0.7)))
+
+    # ---- 主循环 ----
+    def run(self):
+        self.ocr.warmup()
+        while not self._stop.is_set():
+            if not self.enabled.is_set():
+                time.sleep(0.1)
+                continue
+            try:
+                result = self.scan_once()
+            except Exception as exc:  # pragma: no cover
+                logutil.log_exception("扫描异常", exc)
+                result = ScanResult()
+                result.message = f"识别异常：{exc}"
+            self.last_result = result
+            result.auto_scroll_enabled = self.auto_scroll.is_set()
+            result.scroll_note = self._scroll_note
+            self._display_ack.clear()
+            if (result.signature is not None and not self.auto_scroll.is_set()
+                    and not result.cached):
+                self._last_scan_sig = result.signature
+                self._last_scan_at = time.time()
+                self._last_scan_mode = self.settings.get("scan_mode", "mastery")
+                self._last_scan_payload = {
+                    "matches": result.matches,
+                    "labels": result.labels,
+                    "groups": result.groups,
+                    "ocr_lines": result.ocr_lines,
+                    "ok": result.ok,
+                    "message": result.message,
+                }
+            try:
+                self.results.put_nowait(result)
+            except queue.Full:
+                try:
+                    self.results.get_nowait()
+                    self.results.put_nowait(result)
+                except queue.Empty:
+                    pass
+            # 本屏识别结果已经交给界面之后，才允许滚动到下一屏
+            if self.auto_scroll.is_set():
+                try:
+                    self._after_scan_scroll(result)
+                except Exception as exc:  # pragma: no cover
+                    logutil.log_exception("自动滚动异常", exc)
+                    self.auto_scroll.clear()
+                    self._scroll_note = f"自动滚动异常：{exc}"
+            interval = max(0.3, float(self.settings.get("scan_interval_ms", 1200)) / 1000.0)
+            end = time.time() + interval
+            while time.time() < end and not self._stop.is_set():
+                if not self.enabled.is_set():
+                    break
+                time.sleep(0.05)
+
+    def scan_once(self):
+        result = ScanResult()
+        result.timestamp = time.time()
+        region, hwnd = capture.target_region(self.settings)
+        if not region:
+            result.message = "未找到游戏窗口，请确认游戏已以窗口化全屏运行"
+            return result
+        result.region = region
+        result.hwnd = hwnd
+
+        t0 = time.perf_counter()
+        image = capture.grab(region)
+        t1 = time.perf_counter()
+        result.capture_ms = (t1 - t0) * 1000
+        result.signature = self._signature(image)
+
+        scan_mode = self.settings.get("scan_mode", "mastery")
+        # 同一屏重复扫描时直接复用结果；画面一变就立刻重新识别，做到接近实时
+        if (not self.auto_scroll.is_set() and result.signature is not None
+                and self._similar(result.signature, self._last_scan_sig)
+                and self._last_scan_payload and self._last_scan_mode == scan_mode
+                and time.time() - self._last_scan_at < 8.0):
+            payload = self._last_scan_payload
+            result.matches = payload["matches"]
+            result.labels = payload["labels"]
+            result.groups = payload.get("groups", [])
+            result.ocr_lines = payload["ocr_lines"]
+            result.ok = payload["ok"]
+            result.message = payload["message"]
+            result.cached = True
+            result.engine_name = self.ocr.engine_used
+            result.total_ms = (time.perf_counter() - t0) * 1000
+            return result
+
+        if scan_mode == "mastery":
+            return self._scan_mastery(result, image, t0, t1)
+
+        scan_image, offset = self._crop_for_scan(image)
+        lines = self.ocr.recognize(scan_image)
+        t2 = time.perf_counter()
+        result.ocr_ms = (t2 - t1) * 1000
+        result.ocr_lines = len(lines)
+        result.engine_name = self.ocr.engine_used
+
+        # 合并被拆成两行的物品名，并把坐标换算回窗口坐标
+        lines = merge_name_lines(lines)
+        ox, oy = offset
+        for line in lines:
+            if line.get("box"):
+                x, y, w, h = line["box"]
+                line["box"] = (x + ox, y + oy, w, h)
+
+        matches = self.matcher.match_lines(lines)
+        t3 = time.perf_counter()
+        result.match_ms = (t3 - t2) * 1000
+        result.total_ms = (t3 - t0) * 1000
+        result.matches = matches
+        matched_boxes = {tuple(m.box) for m in matches if m.box}
+        result.unmatched = [l for l in lines if l.get("box") and tuple(l["box"]) not in matched_boxes]
+
+        if not matches:
+            result.message = "本屏未识别到图鉴条目"
+            return result
+
+        result.ok = True
+        self.last_detect_at = time.time()
+        self.warned = False
+
+        icon_hits = []
+        if self.settings.get("icon_match_enabled", True) and self.icons.ready:
+            # 图标模板匹配较慢，每 3 屏做一次，名称识别仍然每屏都跑
+            self._icon_tick = getattr(self, "_icon_tick", 0) + 1
+            if self._icon_tick % 3 == 1:
+                icon_hits = self.icons.match(image, float(self.settings.get("icon_threshold", 0.8)))
+                result.icon_hits = len(icon_hits)
+
+        # 先处理图标命中（可能写入自动标记），再生成名称标注，保证状态一致
+        labels = self._icon_labels(icon_hits, matches)
+        labels += self._build_labels(matches)
+        result.labels = labels
+        return result
+
+    def _scan_mastery(self, result, image, t0, t1):
+        """配备界面：实时在物品右上角标注 已精通 / 未精通。
+
+        只标注，不写本地状态；写入走“精通采集”页的确认流程。
+        判定来源：卡片下方的“最高等级 / 无等级”文字 + 精通图标模板。
+        """
+        from .mastery_scan import parse, parse_inventory, sort_screen_rows
+
+        # 识别模式完全由用户在 F8 核对窗右上角选择：仓库模式 / 精通模式，不做自动猜测
+        inventory_mode = self.screen_mode == "inventory"
+        ratio = self.settings.get("mastery_region_ratio")
+        if inventory_mode:
+            ratio = list(ratio or [0.03, 0.19, 0.99, 0.92])
+            ratio[1] = min(float(ratio[1]), 0.19)  # 覆盖仓库第一行部件的数量标签
+        scan_image, offset = self._crop_for_scan(image, ratio)
+        scale = float(self.settings.get("inventory_ocr_scale", 0.75)) if inventory_mode else None
+        lines = self.ocr.recognize(scan_image, include_quantities=True, scale=scale)
+        t2 = time.perf_counter()
+        result.ocr_ms = (t2 - t1) * 1000
+        result.ocr_lines = len(lines)
+        result.engine_name = self.ocr.engine_used
+
+        ox, oy = offset
+        for line in lines:
+            if line.get("box"):
+                x, y, w, h = line["box"]
+                line["box"] = (x + ox, y + oy, w, h)
+
+        # 是否开启暗卡强化完全跟随核对窗里的「暗卡强化（图标+强识别）」勾选状态
+        use_augment = bool(self.settings.get("icon_augment", True))
+        # 暗卡强化：对名称条发暗的卡片单独放大做单行强识别，宁可慢一点也要认准暗卡
+        if use_augment and lines:
+            try:
+                from . import card_state
+                from .mastery_scan import _is_equip, _is_scan
+                accept = _is_scan if inventory_mode else _is_equip
+                boxes = [line["box"] for line in lines
+                         if line.get("box") and not line.get("quantity_zone")]
+                scores = card_state.score_many(image, boxes)
+                line_by_box = {line["box"]: line for line in lines if line.get("box")}
+                enhanced = 0
+                for box, sc in zip(boxes, scores):
+                    if sc is None or sc > 0.12 or enhanced >= 40:
+                        continue
+                    line = line_by_box.get(box)
+                    if line is None:
+                        continue
+                    text = line.get("text") or ""
+                    matched = self.matcher.match_line(text, None, accept=accept) is not None
+                    if matched and float(line.get("score") or 0) >= 0.85:
+                        continue
+                    bx, by, bw, bh = box
+                    left = int(max(0, bx - 6))
+                    right = int(min(image.width, bx + bw + 6))
+                    top = int(max(0, by - 4))
+                    bottom = int(min(image.height, by + bh + 4))
+                    if right - left < 16 or bottom - top < 8:
+                        continue
+                    piece = image.crop((left, top, right, bottom))
+                    new_text, new_score = self.ocr.recognize_line(piece)
+                    enhanced += 1
+                    if (new_text and new_score >= 0.35
+                            and self.matcher.match_line(new_text, None, accept=accept) is not None):
+                        line["text"] = new_text
+                        line["score"] = max(float(line.get("score") or 0), new_score)
+                        line["via"] = "暗卡强识别"
+                if enhanced:
+                    logutil.log(f"暗卡强识别：{enhanced} 张")
+            except Exception as exc:
+                logutil.log_exception("暗卡增强失败", exc)
+
+        column_width = None
+        if inventory_mode:
+            # 仓库模式：只识别仓库条目（部件 / 遗物 / 赋能及仓库里的装备），不做精通白底判定
+            rows = parse_inventory(lines, self.matcher)
+            if rows:
+                from .arcane_rank import fill_arcane_ranks
+                fill_arcane_ranks(image, rows)
+        else:
+            # 精通模式：只识别配备页装备的精通状态，不做仓库数量匹配
+            rows = parse(lines, self.matcher)
+            if rows and self.settings.get("card_dim_enabled", True):
+                from . import card_state
+                boxes = [r["box"] for r in rows]
+                column_width = card_state.column_width(boxes)
+                dims = card_state.classify(
+                    image, boxes, float(self.settings.get("dim_sensitivity", 1.0)))
+                for row, dim in zip(rows, dims):
+                    if dim is True:
+                        row["status"] = "hidden"
+                        row["via"] = "名称条无白底（未获得）"
+                    elif dim is False and row["status"] == "unknown":
+                        row["status"] = "owned"
+                        row["via"] = "名称条白底（已获得）"
+        result.matches = rows
+
+        # 严格按截图顺序排列：从上到下、同一行从左到右
+        rows = sort_screen_rows(rows)
+        result.matches = rows
+
+        # 按卡片所在行分组，供界面一行一行核对
+        def group_lines(items):
+            groups = []
+            for row in sorted(items, key=lambda r: r["box"][1]):
+                height = row["box"][3]
+                if groups and abs(row["box"][1] - groups[-1][0]["box"][1]) <= max(8, height * 1.8):
+                    groups[-1].append(row)
+                else:
+                    groups.append([row])
+            return groups
+
+        result.groups = group_lines(rows)
+        from .mastery_scan import MASTERABLE_CATS
+
+        # 精通图标只“归属”给最近的卡片，不单独生成无主标签，避免误标别的东西
+        icon_mastered = set()
+        if (not inventory_mode and self.settings.get("icon_match_enabled", True)
+                and self.icons.ready and rows):
+            self._icon_tick = getattr(self, "_icon_tick", 0) + 1
+            if self._icon_tick % 3 == 1:
+                hits = self.icons.match(scan_image, float(self.settings.get("icon_threshold", 0.7)))
+                result.icon_hits = len(hits)
+                for hit in hits:
+                    hx, hy, hw, hh = hit["box"]
+                    gx, gy = hx + ox, hy + oy
+                    best, best_d = None, 1e9
+                    for r in rows:
+                        x, y, w, h = r["box"]
+                        center_x = x + w / 2.0
+                        dx = abs(gx - center_x)
+                        dy = gy - y
+                        if dx <= max(w * 1.8, 150) and -h * 5.0 <= dy <= h * 1.5:
+                            distance = dx + abs(dy) * 0.6
+                            if distance < best_d:
+                                best, best_d = r, distance
+                    if best is not None:
+                        icon_mastered.add(id(best))
+
+        # 自动滚动也启用暗卡强化：用公开图标哈希补上 OCR 完全漏掉的卡片
+        # （图标库只有可精通装备，只在配备页启用，避免把仓库里的部件/赋能图标误匹配成装备）
+        if (use_augment and not inventory_mode
+                and getattr(self, "icon_lib", None) is not None and self.icon_lib.ready() and rows):
+            try:
+                self._icon_augment_rows(image, rows, group_lines(rows))
+                rows = sort_screen_rows(rows)
+                result.matches = rows
+                result.groups = group_lines(rows)
+            except Exception as exc:
+                logutil.log_exception("自动滚动图标补充失败", exc)
+
+        def label_pos(x, y, w, h):
+            """标注紧贴名称框左上方，保证与卡片文字框对齐，不再上下偏离。"""
+            return int(max(0, x)), int(max(0, y - 32))
+
+        labels = []
+        for r in rows:
+            if r["status"] == "unknown":
+                continue
+            cat = r["item"].get("cat")
+            x, y, w, h = r["box"]
+            lx, ly = label_pos(x, y, w, h)
+            if r["status"] == "hidden":
+                labels.append((lx, ly, "未获得", STATUS_UNKNOWN, r["item"]["id"]))
+                continue
+            if cat == "部件":
+                from .catalog import is_prime_part
+                parent = self.catalog.parent_of(r["item"])
+                mastered_part = (is_prime_part(r["item"]) and parent
+                                 and self.state.get_status(parent["id"]) >= STATUS_MASTERED)
+                if mastered_part:
+                    labels.append((lx, ly, "已精通", STATUS_MASTERED, r["item"]["id"]))
+                else:
+                    labels.append((lx, ly, "已获得", STATUS_OWNED, r["item"]["id"]))
+                continue
+            mastered = r["status"] == "mastered" or id(r) in icon_mastered
+            if cat in MASTERABLE_CATS:
+                # 亮卡但没有“最高等级”：只是“已获得”，不算精通
+                text = "已精通" if mastered else "已获得"
+            else:
+                text = "已获得"
+            labels.append((lx, ly, text,
+                           STATUS_MASTERED if mastered else STATUS_OWNED, r["item"]["id"]))
+
+        t3 = time.perf_counter()
+        result.match_ms = (t3 - t2) * 1000
+        result.total_ms = (t3 - t0) * 1000
+        result.labels = labels
+        if labels:
+            result.ok = True
+            self.last_detect_at = time.time()
+            self.warned = False
+        else:
+            result.message = ("本屏未识别到仓库条目，可滚动界面后再看" if inventory_mode
+                              else "本屏未识别到战甲/武器/部件，可滚动界面后再看")
+        return result
+
+    def _icon_augment_rows(self, image, rows, groups):
+        """用公开图标哈希补充 OCR 完全漏掉的暗卡（只补可精通装备）。"""
+        from . import card_state
+        from .mastery_scan import MASTERABLE_CATS
+
+        icon_lib = getattr(self, "icon_lib", None)
+        known = {r["item"]["id"] for r in rows}
+        inventory_page = self.screen_mode == "inventory"
+        added = 0
+        for group in groups:
+            xs = sorted(r["box"][0] for r in group)
+            if len(xs) < 2:
+                continue
+            gaps = [b - a for a, b in zip(xs, xs[1:]) if 40 < b - a < 400]
+            if not gaps:
+                continue
+            gaps.sort()
+            column = gaps[len(gaps) // 2]
+            name_y = min(r["box"][1] for r in group)
+            name_h = max(r["box"][3] for r in group)
+            columns = set(xs)
+            left = xs[0]
+            while left - column > 8:
+                left -= column
+                columns.add(left)
+            right = xs[-1]
+            while right + column < image.width - 8:
+                right += column
+                columns.add(right)
+            for x in sorted(columns):
+                if any(abs(x - known_x) < column * 0.5 for known_x in xs):
+                    continue
+                icon_h = max(24, column * 0.72)
+                top = int(name_y - icon_h * 0.95)
+                if top < 0:
+                    continue
+                crop = image.crop((int(x), top, int(x + column * 0.92), int(top + icon_h)))
+                item, distance = icon_lib.match(crop)
+                if not item or item["id"] in known:
+                    continue
+                if item.get("cat") not in MASTERABLE_CATS:
+                    continue
+                known.add(item["id"])
+                status = "owned" if inventory_page else "hidden"
+                via = f"图标匹配（距离 {distance}）"
+                box = (x, name_y, column * 0.9, name_h)
+                if not inventory_page:
+                    sc = card_state.score(image, box)
+                    if sc is not None and sc >= 0.30:
+                        status = "owned"
+                        via = f"图标匹配·白底（距离 {distance}）"
+                row = {"item": item, "name": item.get("zh"), "status": status,
+                       "box": box, "via": via}
+                group.append(row)
+                rows.append(row)
+                added += 1
+        if added:
+            logutil.log(f"自动滚动图标匹配补充 {added} 张")
+
+    @staticmethod
+    def _signature(image):
+        """画面指纹：64×64 灰度缩略图。
+
+        只用 24×24 并粗量化时，滚过一整行后因为卡片网格重复会被误判成同一屏；
+        提高到 64×64 保留卡片图案与文字差异，滚一行也能明显区分。
+        """
+        try:
+            import numpy as np
+            small = image.convert("L").resize((64, 64))
+            return np.asarray(small, dtype=np.int16)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _similar(a, b):
+        """两张指纹是否算同一屏（允许少量像素因动态背景闪烁变化）。"""
+        if a is None or b is None:
+            return False
+        try:
+            import numpy as np
+            if getattr(a, "shape", None) != getattr(b, "shape", None):
+                return False
+            diff = np.abs(a.astype(np.int16) - b.astype(np.int16))
+            changed = float((diff > 18).mean())
+            return changed < 0.05
+        except Exception:
+            return False
+
+    def _crop_for_scan(self, image, ratio="default"):
+        """只识别物品网格所在区域，减少无关文字，降低 OCR 耗时。
+
+        ratio 为 [左, 上, 右, 下] 的比例，None 则识别整个窗口。
+        """
+        if ratio == "default":
+            ratio = self.settings.get("scan_region_ratio")
+        if not ratio or len(ratio) != 4:
+            return image, (0, 0)
+        w, h = image.size
+        left = int(w * max(0.0, min(1.0, ratio[0])))
+        top = int(h * max(0.0, min(1.0, ratio[1])))
+        right = int(w * max(0.0, min(1.0, ratio[2])))
+        bottom = int(h * max(0.0, min(1.0, ratio[3])))
+        if right - left < 100 or bottom - top < 100:
+            return image, (0, 0)
+        return image.crop((left, top, right, bottom)), (left, top)
+
+    def _build_labels(self, matches):
+        labels = []
+        offset_y = int(self.settings.get("overlay_offset_y", -8))
+        for m in matches:
+            box = m.box
+            if not box:
+                continue
+            status = self.state.get_status(m.item["id"])
+            label = self._status_text(m.item, status)
+            # 叠加层与截图区域原点重合，这里使用相对坐标
+            x = box[0]
+            y = box[1] + offset_y - 30
+            if y < 4:
+                y = box[1] + box[3] + 6
+            labels.append((x, y, label, status, m.item["id"]))
+        return labels
+
+    def _status_text(self, item, status):
+        masterable = item.get("masterable", True)
+        if status == STATUS_MASTERED:
+            return "已精通" if masterable else "已收集"
+        if status == STATUS_OWNED:
+            return "未精通" if masterable else "已获得"
+        return "未获得" if masterable else "未收集"
+
+    def _icon_labels(self, icon_hits, matches):
+        """图标命中时，关联最近的物品名并自动标记为已精通；只为新标记的条目加图标标签。"""
+        if not icon_hits:
+            return []
+        labels = []
+        name_boxes = [(m, m.box) for m in matches if m.box]
+        auto_mark = bool(self.settings.get("icon_auto_mark", True))
+        changed = []
+        for hit in icon_hits:
+            hx, hy, hw, hh = hit["box"]
+            hcx, hcy = hx + hw / 2, hy + hh / 2
+            best, best_dist = None, 1e9
+            for m, box in name_boxes:
+                bx, by = box[0] + box[2] / 2, box[1] + box[3] / 2
+                dist = ((bx - hcx) ** 2 + (by - hcy) ** 2) ** 0.5
+                if dist < best_dist:
+                    best, best_dist = m, dist
+            if best is None or best_dist > 260:
+                continue
+            if auto_mark and self.state.get_status(best.item["id"]) < STATUS_MASTERED:
+                self.state.set_status(best.item["id"], STATUS_MASTERED, save=False)
+                changed.append(best.item["id"])
+                labels.append((hx, hy - 24, "已精通", STATUS_MASTERED, best.item["id"]))
+        if changed:
+            self.state.save()
+            if self.on_auto_mark:
+                try:
+                    self.on_auto_mark(changed)
+                except Exception:
+                    pass
+        return labels
