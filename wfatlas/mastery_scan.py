@@ -144,8 +144,237 @@ def parse(lines, matcher):
             "status": status,
             "box": m.box,
             "via": via,
+            "match_method": getattr(m, "method", ""),
+            "match_score": getattr(m, "score", 0.0),
         })
     return results
+
+
+UI_NOISE_WORDS = ("识别屏幕", "停止滚动", "确认并写入", "库模式", "模式：", "模式:",
+                  "选择你仓库", "识别中", "已暂停", "上一页", "下一页", "自动滚动",
+                  "未获得", "已获得", "已精通", "未识别", "购物车", "取消")
+
+
+def _join_name_block(block):
+    if len(block) == 1:
+        return block[0]
+    xs = [l["box"][0] for l in block]
+    ys = [l["box"][1] for l in block]
+    x2 = [l["box"][0] + l["box"][2] for l in block]
+    y2 = [l["box"][1] + l["box"][3] for l in block]
+    return {
+        "text": "".join((l.get("text") or "").strip() for l in block),
+        "score": min(float(l.get("score") or 0) for l in block),
+        "box": (min(xs), min(ys), max(x2) - min(xs), max(y2) - min(ys)),
+    }
+
+
+def card_blocks(lines, scale=1.0):
+    """按“列（x）+ 卡片内行块（y）”把 OCR 行聚成卡片，返回 [[line, ...], ...]。
+
+    同一张卡片上的名称、最高等级 / 无等级、设计图后缀、数量等行都会落进同一块，
+    用于按“张”统计暗卡，而不是把一张卡的多行文字当成多张暗卡。
+    scale 为坐标缩放倍率（框选识别时图片会放大 2~3 倍）。
+    """
+    items = []
+    for line in lines or []:
+        box = line.get("box")
+        text = (line.get("text") or "").strip()
+        if not box or not text or line.get("quantity_zone"):
+            continue
+        if re.fullmatch(r"[0-9]+", _compact_text(text)):
+            continue
+        items.append(line)
+    if not items:
+        return []
+    items_sorted = sorted(items, key=lambda l: l["box"][0] + l["box"][2] / 2.0)
+    cols = []
+    for line in items_sorted:
+        x, y, w, h = line["box"]
+        cx = x + w / 2.0
+        hit = None
+        for col in cols:
+            if abs(cx - col["cx"]) <= max(64.0 * scale, min(w, col["w"]) * 0.65):
+                hit = col
+                break
+        if hit is None:
+            cols.append({"cx": cx, "w": w, "lines": [line]})
+        else:
+            hit["lines"].append(line)
+    blocks = []
+    for col in cols:
+        col_lines = sorted(col["lines"], key=lambda l: l["box"][1] + l["box"][3] / 2.0)
+        block = []
+        block_cy = None
+        for line in col_lines:
+            x, y, w, h = line["box"]
+            cy = y + h / 2.0
+            if block and abs(cy - block_cy) <= 84.0 * scale:
+                block.append(line)
+                block_cy = (block_cy * (len(block) - 1) + cy) / len(block)
+            else:
+                if block:
+                    blocks.append(block)
+                block = [line]
+                block_cy = cy
+        if block:
+            blocks.append(block)
+    return blocks
+
+
+RANK_WORD_HINTS = ("最高等级", "无等级", "最等级", "高等级", "未等级")
+
+
+def is_card_name_line(line):
+    """判断一行 OCR 文字是不是卡片物品名（排除“最高等级/无等级”、纯数字、界面噪声）。"""
+    if not line or line.get("quantity_zone"):
+        return False
+    text = (line.get("text") or "").strip()
+    if not text:
+        return False
+    compact = _compact_text(text)
+    if not compact:
+        return False
+    if any(word in compact for word in RANK_WORD_HINTS):
+        return False
+    if all(ch.isdigit() or ch in "x×.,%|｜-—_·" for ch in compact):
+        return False
+    if any(word in compact for word in UI_NOISE_WORDS):
+        return False
+    return True
+
+
+def _card_name_cells(lines):
+    """按“列（x）+ 卡片内行块（y）”把名称行聚成卡片格，返回 [(lines, union_box, text)]。"""
+    out = []
+    for block in card_blocks(lines, 1.0):
+        union = _join_name_block(block)
+        out.append((block, union["box"], union["text"]))
+    return out
+
+
+def merge_card_grid_lines(lines):
+    """把同一张卡片内被 OCR 拆成多行的名称按卡片格拼回一行，再参与匹配。
+
+    长名字（如“圣装三位一体头部神经光元 设计图”）在卡片上折成 2~3 行，
+    甚至把词从中间断开（“圣装三位一体头”+“部神经光元”+“设计图”）。
+    按列 + 卡片内行块拼回后，名称才完整。
+    """
+    cells = _card_name_cells(lines)
+    if not cells:
+        return list(lines or [])
+    return [_join_name_block(block) for block, _box, _text in cells]
+
+
+def _is_inventory_item(item):
+    """仓库模式真正会记录的条目分类（部件 / 遗物 / 赋能），不含战甲武器本体。"""
+    return (item.get("cat") or "") in {"部件", "遗物", "赋能"}
+
+
+def strong_scan_unmatched_cells(image, lines, matcher, accept, ocr, max_cells=12, max_deep_cells=3):
+    # max_deep_cells 仅在未用深模型整屏识别时才需要
+    """把拼起来仍匹配不上图鉴的卡片格逐行放大强识别，修正长名断行/漏字/错字。
+
+    先用 PP-OCRv6 small 快速重读；仍匹配不上、且装了 PP-OCRv5 server 深识别模型时，
+    再用它重读（较慢，每屏最多 max_deep_cells 个格子）。匹配成功才替换原文本行。
+    """
+    if image is None or not lines or matcher is None or ocr is None:
+        return lines
+    try:
+        cells = _card_name_cells(lines)
+    except Exception:
+        return lines
+    if not cells:
+        return lines
+    deep_available = False
+    try:
+        deep_available = bool(ocr.strong.deep_available())
+        # 主识别/单行识别已经直接在用 PP-OCRv5 server 时，不必再换同一模型重读一遍
+        if getattr(ocr, "uses_deep_primary", lambda: False)():
+            deep_available = False
+    except Exception:
+        deep_available = False
+    deep_left = max_deep_cells if deep_available else 0
+
+    def matched_ok(text, box):
+        if not text:
+            return False
+        # 匹配到圣装战甲成品部件但没有“设计”字样时不再算失败：
+        # 游戏里确实存在铸造出来的成品部件，是否设计图由用户弹窗确认。
+        return matcher.match_line(text, box, accept=accept) is not None
+
+    def read_cell(block, tier):
+        parts, scores = [], []
+        for line in block:
+            bx, by, bw, bh = line["box"]
+            left = int(max(0, bx - 4))
+            top = int(max(0, by - 3))
+            right = int(min(image.width, bx + bw + 4))
+            bottom = int(min(image.height, by + bh + 3))
+            new_text, new_score = "", 0.0
+            if right - left >= 10 and bottom - top >= 8:
+                try:
+                    piece = image.crop((left, top, right, bottom))
+                    if tier == "strong":
+                        new_text, new_score = ocr.recognize_line(piece, tier="strong")
+                    else:
+                        new_text, new_score = ocr.recognize_line(piece)
+                except Exception:
+                    new_text, new_score = "", 0.0
+            if new_text and float(new_score or 0) >= 0.30:
+                parts.append(str(new_text).strip())
+                scores.append(float(new_score))
+            else:
+                parts.append((line.get("text") or "").strip())
+                scores.append(float(line.get("score") or 0))
+        return "".join(parts), scores
+
+    drop_ids = set()
+    new_lines = []
+    tried = 0
+    for block, union_box, text in cells:
+        if tried >= max_cells:
+            break
+        union = _join_name_block(block)
+        if any(word in text for word in UI_NOISE_WORDS):
+            continue
+        if matched_ok(text, union_box):
+            continue
+        tried += 1
+        combined, scores = read_cell(block, "fast")
+        ok = matched_ok(combined, union_box)
+        if not ok and deep_left > 0:
+            deep_left -= 1
+            deep_text, deep_scores = read_cell(block, "strong")
+            if matched_ok(deep_text, union_box):
+                combined, scores, ok = deep_text, deep_scores, True
+        if not ok:
+            continue
+        new_line = {"text": combined, "box": union_box,
+                    "score": min(scores) if scores else 0.0}
+        for line in block:
+            drop_ids.add(id(line))
+        new_lines.append(new_line)
+    if not new_lines:
+        return lines
+    out = [line for line in lines if id(line) not in drop_ids]
+    out.extend(new_lines)
+    return out
+
+
+# 程序标注层显示的标签文字：绝不能被截图识别进来，避免盖住/污染物品名称
+OVERLAY_LABEL_TEXTS = {"已精通", "已获得", "未获得", "未识别", "已收集", "未精通"}
+
+
+def drop_overlay_labels(lines):
+    """丢弃恰好等于程序标注文字的 OCR 整行（标注层若被截进来时的兜底过滤）。"""
+    out = []
+    for line in lines or []:
+        text = _compact_text(line.get("text") or "")
+        if text in OVERLAY_LABEL_TEXTS:
+            continue
+        out.append(line)
+    return out
 
 
 def sort_screen_rows(rows):
@@ -167,6 +396,114 @@ def sort_screen_rows(rows):
         group.sort(key=lambda r: r["box"][0])
         out.extend(group)
     return out + others
+
+
+def _card_grid_priority(row):
+    """同一张卡片区块里出现多条结果时，决定保留哪一条。"""
+    item = row.get("item") or {}
+    zh = item.get("zh") or ""
+    uid = item.get("uid") or ""
+    raw = _compact_text(row.get("text") or "")
+    is_blueprint = ("设计图" in zh or "蓝图" in zh or "Blueprint" in uid
+                    or "设计图" in raw or "蓝图" in raw)
+    method = row.get("match_method") or ""
+    method_rank = {"精确": 3, "国服": 3, "包含": 2, "模糊": 1}.get(method, 2)
+    try:
+        score = float(row.get("match_score") or row.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        score = 0.0
+    return (1 if is_blueprint else 0, method_rank, score)
+
+
+def split_card_grid(rows):
+    """按卡片网格聚类；同一格出现多个不同物品时返回冲突候选，交给用户选择。
+
+    仓库 / 配备页都是规则卡片网格（一行 N 个卡片位置，每格最多一个物品）。
+    返回 (deduped_rows, conflicts)：
+      - 同一格只有一种物品：直接去重，保留最可信的一条；
+      - 同一格出现多个不同物品：不擅自替用户决定，该格不进入 deduped_rows，
+        放进 conflicts（{"box","candidates","default"}），由界面弹窗让用户选。
+    """
+    rows = list(rows or [])
+    good = [r for r in rows if isinstance(r, dict) and r.get("box") and r.get("item")]
+    if len(good) < 2:
+        return rows, []
+    # 先按 y 分成“行带”（行距远大于卡片内名称行与设计图行的距离，不会把上下两行混在一起）
+    ordered = sorted(good, key=lambda r: (r["box"][1] + r["box"][3] / 2.0, r["box"][0]))
+    bands = []
+    for row in ordered:
+        x, y, w, h = row["box"]
+        cy = y + h / 2.0
+        placed = False
+        for band in bands:
+            if abs(cy - band["cy"]) <= max(56.0, min(h, band["h"]) * 2.2):
+                band["rows"].append(row)
+                placed = True
+                break
+        if not placed:
+            bands.append({"cy": cy, "h": h, "rows": [row]})
+    # 每一行内按 x 聚成卡片格：不写死列数，一行人 6 格还是 8 格由本行卡片实际位置实时决定
+    cells = []
+    for band in bands:
+        band_rows = sorted(band["rows"], key=lambda r: r["box"][0] + r["box"][2] / 2.0)
+        line_cells = []
+        for row in band_rows:
+            x, y, w, h = row["box"]
+            cx = x + w / 2.0
+            hit = None
+            for cell in line_cells:
+                if abs(cx - cell["cx"]) <= max(64.0, min(w, cell["w"]) * 0.65):
+                    hit = cell
+                    break
+            if hit is None:
+                line_cells.append({"cx": cx, "w": w, "rows": [row]})
+            else:
+                hit["rows"].append(row)
+        cells.extend(line_cells)
+    kept_ids = set()
+    conflicts = []
+    for cell in cells:
+        cell_rows = cell["rows"]
+        ids = {(r.get("item") or {}).get("id") for r in cell_rows}
+        if len(cell_rows) == 1 or len(ids) == 1:
+            kept_ids.add(id(max(cell_rows, key=_card_grid_priority)))
+        else:
+            best = max(cell_rows, key=_card_grid_priority)
+            conflicts.append({
+                "box": tuple(best.get("box") or cell_rows[0]["box"]),
+                "candidates": list(cell_rows),
+                "default": best,
+            })
+    deduped = [r for r in rows
+               if id(r) in kept_ids
+               or not (isinstance(r, dict) and r.get("box") and r.get("item"))]
+    return deduped, conflicts
+
+
+def dedupe_card_grid(rows):
+    """同一卡片区块只保留一个识别结果（非交互场景的兜底：冲突时按设计图/高分优先）。"""
+    deduped, conflicts = split_card_grid(rows)
+    if conflicts:
+        chosen = [c["default"] for c in conflicts]
+        origin = {id(r): i for i, r in enumerate(rows or [])}
+        deduped = sorted(deduped + chosen, key=lambda r: origin.get(id(r), 0))
+    return deduped
+
+
+def split_uncertain(rows):
+    """把不确定的识别结果（模糊匹配 / 低置信度）挑出来交给用户确认，不擅自发配。"""
+    sure, unsure = [], []
+    for row in rows or []:
+        method = row.get("match_method") or ""
+        try:
+            score = float(row.get("match_score") or 1.0)
+        except (TypeError, ValueError):
+            score = 1.0
+        if method == "模糊" or (method and score < 0.90):
+            unsure.append(row)
+        else:
+            sure.append(row)
+    return sure, unsure
 
 
 QUANTITY_RE = re.compile(r"^[^0-9]{0,2}([0-9]{1,7})$")
@@ -292,7 +629,7 @@ def parse_inventory(lines, matcher):
 
     results = {}
     relic_rows = []
-    merged_lines = merge_name_lines(name_lines)
+    merged_lines = merge_name_lines(merge_card_grid_lines(name_lines))
     used_suffix = set()
     for index, line in enumerate(merged_lines):
         if index in used_suffix:
@@ -305,25 +642,9 @@ def parse_inventory(lines, matcher):
         if not match or match.item.get("cat") not in RECORD_CATS:
             continue
         item = match.item
-        compact = _compact_text(text)
-        if _needs_blueprint_suffix(item) and "设计图" not in compact and "蓝图" not in compact:
-            # 圣装战甲的 机体 / 系统 / 头部神经光元 在仓库里只以设计图形式存在；
-            # 这里匹配到成品部件，说明“设计图”后缀被 OCR 拆走了。
-            # 先尝试把紧邻的独立“设计图”行拼回来，拼不上就跳过，宁可不记也不记错。
-            sup = _find_blueprint_suffix_line(box, merged_lines, used_suffix)
-            fixed = None
-            if sup is not None:
-                suffix_text = (merged_lines[sup].get("text") or "").strip()
-                new_match = matcher.match_line(f"{text} {suffix_text}", box, accept=_is_scan)
-                if (new_match is not None and new_match.item.get("cat") == "部件"
-                        and ("设计图" in (new_match.item.get("zh") or "")
-                             or "Blueprint" in (new_match.item.get("uid") or ""))):
-                    match = new_match
-                    item = new_match.item
-                    used_suffix.add(sup)
-                    fixed = item
-            if fixed is None:
-                continue
+        # 注：圣装战甲的 机体 / 系统 / 头部神经光元 在游戏里既可能是“设计图”也可能是
+        # 已铸造的成品部件；卡片上写了“设计图”就匹配设计图，没写就按成品部件记录。
+        # 名称被折行/拆字的情况已由 merge_card_grid_lines 拼回整名后再匹配。
         extra_via = ""
         if item.get("cat") in MASTERABLE_CATS:
             # 仓库模式不会产出战甲/武器本体；如果只匹配到本体名，说明名称还没读全
@@ -353,7 +674,9 @@ def parse_inventory(lines, matcher):
             via = f"{extra_via} · {via}"
         if is_relic:
             # 遗物等级等所有遗物卡片收齐后一对一归属，避免抢到旁边卡片的等级文字
-            relic_rows.append({"item": item, "quantity": quantity, "box": box, "via": via})
+            relic_rows.append({"item": item, "quantity": quantity, "box": box, "via": via,
+                               "match_method": getattr(match, "method", ""),
+                               "match_score": getattr(match, "score", 0.0)})
             continue
         # 同一赋能可能同时有多张不同等级的卡片，分开保留
         key = f"{item_id}@{int(x)}_{int(y)}" if is_arcane else item_id
@@ -367,6 +690,8 @@ def parse_inventory(lines, matcher):
             "quantity": quantity,
             "box": box,
             "via": via,
+            "match_method": getattr(match, "method", ""),
+            "match_score": getattr(match, "score", 0.0),
         }
         if is_arcane:
             # 等级由卡片上的 5 个点在后处理里识别（arcane_rank.fill_arcane_ranks）
@@ -410,5 +735,7 @@ def parse_inventory(lines, matcher):
             "box": row["box"],
             "via": row["via"],
             "relic_state": state,
+            "match_method": row.get("match_method", ""),
+            "match_score": row.get("match_score", 0.0),
         }
     return list(results.values())

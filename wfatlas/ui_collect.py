@@ -8,7 +8,8 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 from . import capture, config
-from .mastery_scan import MASTERABLE_CATS, parse, parse_inventory, sort_screen_rows
+from .mastery_scan import (MASTERABLE_CATS, dedupe_card_grid, parse, parse_inventory,
+                           sort_screen_rows, split_card_grid, split_uncertain)
 from .state import STATUS_LABEL, STATUS_MASTERED, STATUS_OWNED, STATUS_UNKNOWN
 
 BG = "#f4f0e8"
@@ -24,6 +25,220 @@ STATUS_CYCLE = [STATUS_MASTERED, STATUS_OWNED, STATUS_UNKNOWN]
 PART_STATUS_CYCLE = [STATUS_MASTERED, STATUS_OWNED, STATUS_UNKNOWN]
 
 
+def ask_conflict_choices(app, conflicts):
+    """同一卡片位置识别出多个不同物品时，弹窗让用户逐个选择正确的那一个。
+
+    仓库 / 精通模式同格出现多个识别结果时调用；等待用户确认（或关闭按默认）
+    后返回每个冲突选中的 row 列表。自动滚动 / 识别会在此之前暂停。
+    """
+    if not conflicts:
+        return []
+    defaults = [c.get("default") or (c.get("candidates") or [None])[0] for c in conflicts]
+    parent = getattr(app, "root", None) or app
+    try:
+        win = tk.Toplevel(parent)
+    except Exception:
+        return [d for d in defaults if d is not None]
+    win.title("同一卡片位置识别出多个结果，请确认")
+    win.configure(bg=BG)
+    try:
+        win.attributes("-topmost", True)
+    except tk.TclError:
+        pass
+    try:
+        capture.exclude_from_capture(win)
+    except Exception:
+        pass
+    screen_w = win.winfo_screenwidth()
+    screen_h = win.winfo_screenheight()
+    width = max(480, min(780, int(screen_w * 0.42)))
+    height = max(260, min(int(screen_h * 0.7), 150 + 96 * len(conflicts)))
+    win.geometry(f"{width}x{height}+{max(0, (screen_w - width) // 2)}+{max(30, (screen_h - height) // 3)}")
+    win.minsize(440, 230)
+    tk.Label(win, text="同一张卡片位置识别出了多个物品，请选择正确的那一个：\n"
+                       "（自动滚动和识别已暂停，确认后继续）",
+             bg=BG, fg=FG, font=FONT_SMALL, justify="left").pack(anchor="w", padx=14, pady=(12, 6))
+    body = tk.Frame(win, bg=BG)
+    body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+    states = []
+    for i, conflict in enumerate(conflicts):
+        box = tk.LabelFrame(body, text=f"卡片 {i + 1}（同一格多个结果）", bg=BG, fg=SUB,
+                            font=FONT_SMALL, bd=1, relief="groove")
+        box.pack(fill="x", pady=4)
+        cands = list(conflict.get("candidates") or [])
+        default = conflict.get("default") or (cands[0] if cands else None)
+        var = tk.StringVar(value=str(id(default)) if default is not None else "")
+        states.append((conflict, var))
+        for cand in cands:
+            item = cand.get("item") or {}
+            name = item.get("zh") or item.get("en") or "未知"
+            cat = item.get("cat") or ""
+            is_bp = ("设计图" in name) or ("Blueprint" in (item.get("uid") or ""))
+            label = f"{name}（{cat}{' · 设计图' if is_bp else ''}）"
+            tk.Radiobutton(box, text=label, value=str(id(cand)), variable=var, bg=BG, fg=FG,
+                           selectcolor=PANEL, activebackground=BG, activeforeground=FG,
+                           font=FONT_SMALL, anchor="w").pack(fill="x", padx=8, pady=2)
+    picked = []
+
+    def finish(use_default=False):
+        picked.clear()
+        for conflict, var in states:
+            cands = list(conflict.get("candidates") or [])
+            chosen = conflict.get("default") or (cands[0] if cands else None)
+            if not use_default and var.get():
+                for cand in cands:
+                    if str(id(cand)) == var.get():
+                        chosen = cand
+                        break
+            if chosen is not None:
+                picked.append(chosen)
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
+
+    footer = tk.Frame(win, bg=BG)
+    footer.pack(fill="x", padx=14, pady=(0, 10))
+    ttk.Button(footer, text="确认选择，继续", style="Accent.TButton",
+               command=lambda: finish(False)).pack(side="right")
+    tk.Label(footer, text="直接关闭窗口则按默认选择（设计图优先）继续", bg=BG, fg=SUB,
+             font=FONT_SMALL).pack(side="left")
+    win.protocol("WM_DELETE_WINDOW", lambda: finish(True))
+    try:
+        win.lift()
+        win.focus_force()
+    except tk.TclError:
+        pass
+    win.wait_window()
+    if len(picked) != len(conflicts):
+        return [d for d in defaults if d is not None]
+    return picked
+
+
+def ask_uncertain_choices(app, uncertain):
+    """不确定的识别结果（模糊匹配 / 低置信度）弹窗让用户确认、改选或跳过，不擅自发配。"""
+    if not uncertain:
+        return []
+    parent = getattr(app, "root", None) or app
+    matcher = getattr(getattr(app, "engine", None), "matcher", None)
+    try:
+        win = tk.Toplevel(parent)
+    except Exception:
+        return []
+    win.title("有不确定的识别结果，请确认")
+    win.configure(bg=BG)
+    try:
+        win.attributes("-topmost", True)
+    except tk.TclError:
+        pass
+    try:
+        capture.exclude_from_capture(win)
+    except Exception:
+        pass
+    screen_w = win.winfo_screenwidth()
+    screen_h = win.winfo_screenheight()
+    width = max(520, min(840, int(screen_w * 0.46)))
+    height = max(300, min(int(screen_h * 0.74), 170 + 120 * len(uncertain)))
+    win.geometry(f"{width}x{height}+{max(0, (screen_w - width) // 2)}+{max(30, (screen_h - height) // 3)}")
+    win.minsize(480, 250)
+    tk.Label(win, text="以下结果识别把握不大（模糊匹配 / 低置信度），请确认或改选：\n"
+                       "（自动滚动和识别已暂停，确认后继续；选「跳过」则本次不记录）",
+             bg=BG, fg=FG, font=FONT_SMALL, justify="left").pack(anchor="w", padx=14, pady=(12, 6))
+    body_wrap = tk.Frame(win, bg=BG)
+    body_wrap.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+    canvas = tk.Canvas(body_wrap, bg=BG, highlightthickness=0)
+    sb = ttk.Scrollbar(body_wrap, orient="vertical", command=canvas.yview)
+    inner = tk.Frame(canvas, bg=BG)
+    inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.create_window((0, 0), window=inner, anchor="nw")
+    canvas.configure(yscrollcommand=sb.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+    canvas.bind("<MouseWheel>",
+                lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+    states = []
+    for i, row in enumerate(uncertain):
+        card = tk.LabelFrame(inner, text=f"第 {i + 1} 条", bg=BG, fg=SUB, font=FONT_SMALL,
+                             bd=1, relief="groove")
+        card.pack(fill="x", pady=4)
+        raw_text = (row.get("text") or (row.get("item") or {}).get("zh") or "").strip()
+        tk.Label(card, text=f"OCR 原文：{raw_text}", bg=BG, fg=SUB, font=FONT_SMALL,
+                 anchor="w").pack(fill="x", padx=8, pady=(2, 2))
+        candidates = []
+        seen = set()
+        base_item = row.get("item")
+        if base_item is not None:
+            candidates.append(base_item)
+            seen.add(base_item.get("id"))
+        if matcher is not None:
+            try:
+                for it, _ratio in matcher.candidates(raw_text, accept=None, limit=6):
+                    if it.get("id") in seen:
+                        continue
+                    seen.add(it.get("id"))
+                    candidates.append(it)
+            except Exception:
+                pass
+        for it in (row.get("extra_candidates") or []):
+            if it.get("id") in seen:
+                continue
+            seen.add(it.get("id"))
+            candidates.append(it)
+        var = tk.StringVar(value=str(id(candidates[0])) if candidates else "skip")
+        states.append((row, var, candidates))
+        for it in candidates[:6]:
+            name = it.get("zh") or it.get("en") or "未知"
+            cat = it.get("cat") or ""
+            is_bp = ("设计图" in name) or ("Blueprint" in (it.get("uid") or ""))
+            tk.Radiobutton(card, text=f"{name}（{cat}{' · 设计图' if is_bp else ''}）",
+                           value=str(id(it)), variable=var, bg=BG, fg=FG, selectcolor=PANEL,
+                           activebackground=BG, activeforeground=FG, font=FONT_SMALL,
+                           anchor="w").pack(fill="x", padx=8, pady=1)
+        tk.Radiobutton(card, text="跳过（本次不记录这条）", value="skip", variable=var,
+                       bg=BG, fg=SUB, selectcolor=PANEL, activebackground=BG,
+                       activeforeground=SUB, font=FONT_SMALL, anchor="w").pack(fill="x", padx=8, pady=1)
+    picked = []
+
+    def finish(skip_all=False):
+        picked.clear()
+        for row, var, candidates in states:
+            if skip_all or var.get() == "skip":
+                continue
+            chosen = None
+            for it in candidates:
+                if str(id(it)) == var.get():
+                    chosen = it
+                    break
+            if chosen is None:
+                continue
+            new_row = dict(row)
+            new_row["item"] = chosen
+            new_row["name"] = chosen.get("zh")
+            new_row["match_method"] = "用户确认"
+            new_row["match_score"] = 1.0
+            picked.append(new_row)
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
+
+    footer = tk.Frame(win, bg=BG)
+    footer.pack(fill="x", padx=14, pady=(0, 10))
+    ttk.Button(footer, text="确认并继续", style="Accent.TButton",
+               command=lambda: finish(False)).pack(side="right")
+    ttk.Button(footer, text="全部跳过", command=lambda: finish(True)).pack(side="right", padx=(0, 8))
+    tk.Label(footer, text="直接关闭窗口 = 全部跳过（不记录）", bg=BG, fg=SUB,
+             font=FONT_SMALL).pack(side="left")
+    win.protocol("WM_DELETE_WINDOW", lambda: finish(True))
+    try:
+        win.lift()
+        win.focus_force()
+    except tk.TclError:
+        pass
+    win.wait_window()
+    return picked
+
+
 class CollectPanel:
     def __init__(self, parent, app):
         self.app = app
@@ -31,6 +246,9 @@ class CollectPanel:
         self.pending = {}
         self.scanning = False
         self.auto_running = False
+        # 新功能「滚动截屏识别」是否进行中，以及当前后台会话（没有时为空）
+        self.capture_running = False
+        self.session = None
         self.lines = []
         self.line_index = 0
         self.line_only = None
@@ -106,8 +324,8 @@ class CollectPanel:
         mode = getattr(self.app.engine, "screen_mode", "mastery")
         allowed_cats = ({"部件", "遗物", "赋能"} if mode == "inventory"
                         else set(MASTERABLE_CATS))
-        # 严格按截图顺序（从上到下、从左到右）进入清单与确认弹窗
-        for r in sort_screen_rows(list(results or [])):
+        # 一个卡片区块只留一条结果（防 OCR 把同一张卡拆成两条）；再按截图顺序进入清单
+        for r in sort_screen_rows(dedupe_card_grid(list(results or []))):
             if not isinstance(r, dict):
                 continue
             item = r["item"]
@@ -221,6 +439,9 @@ class CollectPanel:
 
     # ---------- 扫描 ----------
     def scan(self):
+        if self.auto_running or self.capture_running or self.session is not None:
+            self.status.configure(text="自动滚动 / 滚动截屏识别进行中，请先停止后再手动补扫")
+            return
         if self.scanning:
             return
         self.scanning = True
@@ -244,8 +465,18 @@ class CollectPanel:
                     ratio[1] = min(float(ratio[1]), 0.19)
                     image, _ = self.app.engine._crop_for_scan(image, ratio)
                 lines = self.app.engine.ocr.recognize(image, include_quantities=True)
+                from .mastery_scan import drop_overlay_labels
+                lines = drop_overlay_labels(lines)
+                try:
+                    from .mastery_scan import _is_scan, strong_scan_unmatched_cells
+                    lines = strong_scan_unmatched_cells(
+                        image, lines, self.app.engine.matcher, _is_scan,
+                        self.app.engine.ocr, max_cells=12)
+                except Exception:
+                    pass
                 results = (parse(lines, self.app.engine.matcher) +
                            parse_inventory(lines, self.app.engine.matcher))
+                results = dedupe_card_grid(results)
                 results = sort_screen_rows(results)
                 self.app.root.after(0, lambda: self._done(results, ""))
             except Exception as exc:
@@ -259,6 +490,12 @@ class CollectPanel:
         if error:
             self.status.configure(text=error)
             return
+        results, conflicts = split_card_grid(results)
+        chosen = ask_conflict_choices(self.app, conflicts) if conflicts else []
+        results, uncertain = split_uncertain(results)
+        picked = ask_uncertain_choices(self.app, uncertain) if uncertain else []
+        if chosen or picked:
+            results = sort_screen_rows(list(results) + list(chosen) + list(picked))
         added = self.add_results(results)
         self.status.configure(
             text=f"本次识别 {len(results)} 项，新增 {added} 项；清单共 {len(self.pending)} 项。请核对后点“确认写入图鉴”。")
@@ -268,7 +505,7 @@ class CollectPanel:
         return "停止自动滚动" if running else "开始自动滚动"
 
     def toggle_auto(self):
-        """启停一体：以引擎真实状态为准，停止时绝不再弹开始确认框。"""
+        """旧功能：实时自动滚动（每识别完一屏、结果显示后才滚一屏）。"""
         if self.auto_running or self.app.engine.auto_scrolling:
             self.stop_auto()
             self.app.status_var.set("自动滚动已停止")
@@ -277,6 +514,9 @@ class CollectPanel:
 
     def start_auto(self):
         if self.auto_running:
+            return
+        if self.capture_running or self.session is not None:
+            self.app.status_var.set("滚动截屏识别进行中，请先等它完成或停止")
             return
         self.auto_running = True
         self._scan_seen_ids = set()
@@ -290,7 +530,7 @@ class CollectPanel:
         # 写入时本次没扫到的都按 0 覆盖图鉴
         inventory = getattr(self.app.engine, "screen_mode", "mastery") == "inventory"
         self.full_scan = inventory
-        self.status.configure(text="自动滚动中…每识别完一屏才向下滚动一次，请勿操作鼠标键盘")
+        self.status.configure(text="自动滚动中…每识别完一屏才向下滚动一次（普通模型 + PP-OCRv5 server 精修），请勿操作鼠标键盘")
         self.app.engine.start_auto_scroll()
         self._update_review_hint(True, inventory)
 
@@ -305,7 +545,7 @@ class CollectPanel:
             pass
 
     def stop_auto(self):
-        """无条件停止：引擎自动停止后也要能真正收尾，避免按钮状态卡死。"""
+        """无条件停止旧实时自动滚动：引擎自动停止后也要能真正收尾，避免按钮状态卡死。"""
         self.auto_running = False
         # full_scan 由开启自动滚动时的模式决定：仓库模式手动停止同样算整轮结束，
         # 写入时没扫到的会按 0 清空；精通模式与手动补扫不删除任何条目
@@ -326,6 +566,91 @@ class CollectPanel:
                 review.set_progress(0, f"识别已停止，清单共 {len(self.pending)} 项")
             except tk.TclError:
                 pass
+
+    # ---------- 新功能：滚动截屏识别（先滚到底截屏，后台混合识别后填入核对窗） ----------
+    def _capture_text(self, running):
+        return "停止截屏识别" if running else "滚动截屏识别"
+
+    def _set_capture_button(self, text=None):
+        if text is None:
+            text = self._capture_text(False)
+        review = getattr(self.app, "review", None)
+        if review is not None and hasattr(review, "capture_btn"):
+            try:
+                review.capture_btn.configure(text=text)
+            except tk.TclError:
+                pass
+
+    def toggle_capture(self):
+        """新功能启停：运行中再点一次 = 停止滚动（已截屏幕继续后台识别并填入核对窗）。"""
+        if self.capture_running or self.session is not None:
+            self.stop_capture()
+            self.app.status_var.set("已请求停止滚动截屏识别，已截取的屏幕会继续后台识别并填入核对窗")
+            return
+        self.start_capture()
+
+    def start_capture(self):
+        if self.capture_running or self.session is not None:
+            return
+        # 新功能自己截图并后台识别，先停掉旧实时自动滚动/实时识别，避免抢 OCR
+        if self.auto_running or self.app.engine.auto_scrolling:
+            self.stop_auto()
+        if self.app.review is None:
+            self.app.review = ReviewWindow(self.app)
+        self.app.review_visible = True
+        self.app.review.show()
+        self.app.engine.disable()
+        self.app.engine.stop_auto_scroll()
+        try:
+            self.app.overlay.hide()
+        except Exception:
+            pass
+        self.capture_running = True
+        self._scan_seen_ids = set()
+        self._scan_seen_cats = set()
+        self._deleted_ids = set()
+        self._set_capture_button("■ 停止截屏识别")
+        # 仓库模式一开启就按“整轮快照”处理：无论滚到底还是手动停止，写入时没扫到的按 0 覆盖图鉴
+        inventory = getattr(self.app.engine, "screen_mode", "mastery") == "inventory"
+        self.full_scan = inventory
+        self.status.configure(
+            text="滚动截屏识别中…先逐屏滚动截屏，滚到底后后台识别（整屏使用 PP-OCRv5 server 模型），请勿操作鼠标键盘")
+        from .auto_session import AutoScrollSession
+        self.session = AutoScrollSession(self.app, self)
+        self.session.start()
+
+    def stop_capture(self):
+        """停止滚动截屏识别：截屏阶段停止滚动并继续识别已截屏幕；识别阶段提前整理已有结果。"""
+        session = self.session
+        if session is not None:
+            phase = session.request_stop()
+            if phase == "capturing":
+                self.status.configure(text="已停止滚动，正在后台识别已截取的屏幕…")
+                self._set_capture_button("■ 停止后台识别")
+            elif phase == "recognizing":
+                self.status.configure(text="正在结束当前屏的后台识别并整理结果…")
+            return
+        self.capture_running = False
+        self._set_capture_button()
+
+    def abort_capture(self):
+        """彻底取消扫描截屏识别会话（例如改用框选识别）：丢弃本次截屏，不往清单填任何东西。"""
+        session = self.session
+        if session is not None:
+            try:
+                session.abort()
+            except Exception:
+                pass
+        self.session = None
+        self.capture_running = False
+        self.full_scan = False
+        self.app.engine.stop_auto_scroll()
+        self.app.engine.disable()
+        self._set_capture_button()
+        try:
+            self.app.overlay.hide()
+        except Exception:
+            pass
 
     def note_auto(self, result):
         """由识别结果驱动进度显示：滚动状态与已识别屏数都来自引擎。"""
@@ -570,6 +895,9 @@ class FloatBar(tk.Toplevel):
 
     def apply_pending(self):
         """把清单写入本地图鉴；self 可以是 CollectPanel 实例。"""
+        if getattr(self, "capture_running", False) or getattr(self, "session", None) is not None:
+            self.status.configure(text="后台识别还没结束，完成后会自动填入清单，请稍候再确认写入")
+            return
         if not self.pending:
             self.status.configure(text="清单为空，没有可写入的内容")
             return
@@ -619,7 +947,7 @@ class FloatBar(tk.Toplevel):
 
 
 class ReviewWindow(tk.Toplevel):
-    """识别核对小窗：只在识别时浮在最前，平时隐藏。
+    """识别核对小窗：默认置顶，可用右上角“核对窗置顶”开关取消，平时隐藏。
 
     框选识别只把结果填进这里，点“确认并写入全部”才写进本地图鉴。
     """
@@ -629,13 +957,11 @@ class ReviewWindow(tk.Toplevel):
         self.app = app
         self.title("识别核对 · 确认后写入")
         self.configure(bg=BG)
-        self.geometry("560x400")
-        self.minsize(420, 260)
+        self.geometry("760x420")
+        self.minsize(560, 260)
         self.withdraw()
-        try:
-            self.attributes("-topmost", True)
-        except tk.TclError:
-            pass
+        self.topmost_var = tk.BooleanVar(value=bool(app.settings.get("review_topmost", True)))
+        self._apply_topmost()
 
         head = tk.Frame(self, bg=BG)
         head.pack(fill="x", padx=10, pady=(8, 4))
@@ -643,6 +969,11 @@ class ReviewWindow(tk.Toplevel):
                                     font=("Microsoft YaHei UI", 11, "bold"))
         self.title_label.pack(side="left")
         ttk.Button(head, text="关闭", command=self.app._hide_review).pack(side="right")
+        # 核对窗置顶开关：取消勾选后核对窗可以被其他窗口盖住（后置）
+        tk.Checkbutton(head, text="核对窗置顶", variable=self.topmost_var,
+                       bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
+                       activeforeground=FG, font=FONT_SMALL,
+                       command=self._toggle_topmost).pack(side="right", padx=(0, 10))
         # 右上角：手动选择识别模式（精通模式 = 配备页，仓库模式 = 仓库页数量/赋能）
         mode_box = tk.Frame(head, bg=BG)
         mode_box.pack(side="right", padx=(0, 10))
@@ -677,6 +1008,9 @@ class ReviewWindow(tk.Toplevel):
                    command=self.app.open_region_picker).pack(side="left")
         self.auto_btn = ttk.Button(bar, text="▶ 自动滚动识别", command=self._toggle_auto)
         self.auto_btn.pack(side="left", padx=8)
+        # 新功能按钮：先滚动截屏到底，再后台逐屏识别（整屏全部使用 PP-OCRv5 server 模型）
+        self.capture_btn = ttk.Button(bar, text="▶ 滚动截屏识别", command=self._toggle_capture)
+        self.capture_btn.pack(side="left", padx=(0, 8))
         ttk.Button(bar, text="✓ 确认并写入全部",
                    command=self.confirm_line).pack(side="left", padx=8)
         ttk.Button(bar, text="删除选中", command=self._delete).pack(side="left")
@@ -700,6 +1034,35 @@ class ReviewWindow(tk.Toplevel):
         mode = self.mode_var.get()
         self.app.set_recognition_mode(mode)
 
+    def _apply_topmost(self):
+        """按“核对窗置顶”开关应用窗口层级；关闭后不再强制浮在最前。"""
+        enabled = True
+        try:
+            enabled = bool(self.topmost_var.get())
+        except Exception:
+            enabled = bool(self.app.settings.get("review_topmost", True))
+        try:
+            self.attributes("-topmost", enabled)
+        except tk.TclError:
+            pass
+        if enabled:
+            try:
+                self.lift()
+            except tk.TclError:
+                pass
+
+    def _toggle_topmost(self):
+        enabled = bool(self.topmost_var.get())
+        self.app.settings["review_topmost"] = enabled
+        try:
+            config.save_settings(self.app.settings)
+        except Exception:
+            pass
+        self._apply_topmost()
+        self.status.configure(
+            text="核对窗已取消置顶：可以被其他窗口盖住（后置），按 F8 仍可重新调出" if not enabled
+            else "核对窗已置顶：会一直浮在最前")
+
     def update_auto_hint(self, running, inventory=None):
         """滚动按钮下一行（进度条上一行）的提示，不弹窗。"""
         if inventory is None:
@@ -713,11 +1076,30 @@ class ReviewWindow(tk.Toplevel):
         self.status.configure(text=text)
 
     def _toggle_auto(self):
-        """自动滚动识别：逐屏识别后自动向下滚动，画面不再变化（到底）时自动停止。"""
+        """旧功能：实时自动滚动识别（每识别完一屏、界面显示结果后才自动向下滚动一屏）。"""
         self.app.collect.toggle_auto()
         running = self.app.collect.auto_running and self.app.engine.auto_scrolling
         self.auto_btn.configure(text="■ 停止滚动" if running else "▶ 自动滚动识别")
         self.update_auto_hint(running)
+
+    def _toggle_capture(self):
+        """新功能：滚动截屏识别（先逐屏滚动截屏，再后台用 server 模型逐屏识别并填入本窗，确认后才写入）。"""
+        self.app.collect.toggle_capture()
+        running = bool(getattr(self.app.collect, "capture_running", False))
+        session = getattr(self.app.collect, "session", None)
+        phase = getattr(session, "phase", "") if session is not None else ""
+        if running and phase == "recognizing":
+            self.capture_btn.configure(text="■ 停止后台识别")
+        else:
+            self.capture_btn.configure(text="■ 停止截屏识别" if running else "▶ 滚动截屏识别")
+        if running:
+            inventory = bool(self.app.collect.full_scan)
+            if inventory:
+                text = "仓库模式：滚动截屏 → 后台识别 → 填入本窗；未识别到的写入时按 0 覆盖图鉴"
+            else:
+                text = ("滚动截屏中：滚到底（卡片名称不变）后转后台识别"
+                        "（整屏 PP-OCRv5 server 模型），请勿动鼠标键盘")
+            self.status.configure(text=text)
 
     def set_progress(self, percent, text=None):
         """更新识别进度条（0~100），可选同步状态文字。"""
@@ -732,10 +1114,7 @@ class ReviewWindow(tk.Toplevel):
     def show(self):
         self.deiconify()
         self.lift()
-        try:
-            self.attributes("-topmost", True)
-        except tk.TclError:
-            pass
+        self._apply_topmost()
         self.refresh()
 
     def hide(self):
@@ -804,6 +1183,9 @@ class ReviewWindow(tk.Toplevel):
     def confirm_line(self):
         """写入图鉴：正序的新增 / 升级以及仓库数量直接写入；只有状态倒退才弹窗逐项确认。"""
         panel = self.app.collect
+        if getattr(panel, "capture_running", False) or getattr(panel, "session", None) is not None:
+            self.status.configure(text="后台识别还没结束，完成后会自动填入清单，请稍候再确认写入")
+            return
         items, _rows, _total = panel.current_line_items()
         if not items:
             self.status.configure(text="当前没有可写入的物品")

@@ -3,7 +3,8 @@
 针对游戏仓库界面做了三点优化：
 1. 只保留“宽扁”文本框，跳过右上角数量标签，减少约 25% 识别量；
 2. 使用默认小批次识别，实测比大批次更快；
-3. 暗卡用 PP-OCRv5 server 识别模型单独强化（只对这些卡片生效，不影响整体速度）。
+3. 暗卡 / 失败卡片可用 PP-OCRv5 server 识别模型单独精修；后台整屏识别（deep=True）
+   则整屏全部文字（含数量标签）直接使用 PP-OCRv5 server 模型。
 """
 
 import os
@@ -14,9 +15,22 @@ import numpy as np
 
 from . import config
 
-# 暗卡专用识别模型：先用快的 PP-OCRv6 small，认不出来再用 PP-OCRv5 server 兜底
+# 识别模型：有 PP-OCRv5 server 就直接用最好的；没有时才退回 PP-OCRv6 small
 STRONG_FAST_PATH = os.path.join(config.ASSET_DIR, "models", "PP-OCRv6_rec_small.onnx")
 STRONG_REC_PATH = os.path.join(config.ASSET_DIR, "models", "ch_PP-OCRv5_rec_server.onnx")
+
+
+def primary_rec_path():
+    """普通识别用的模型：PP-OCRv6 small（快，保证能用）；没有时才回退 v5 server。
+
+    更准但很慢的 PP-OCRv5 server 用于：自动滚动识别里的失败卡片/暗卡精修（见 StrongRec），
+    以及后台逐屏识别里的整屏识别（deep=True，全部文字都用 server 模型）。
+    """
+    if os.path.exists(STRONG_FAST_PATH):
+        return STRONG_FAST_PATH
+    if os.path.exists(STRONG_REC_PATH):
+        return STRONG_REC_PATH
+    return None
 
 
 def _prepare_line(image, upscale=3.0):
@@ -37,22 +51,50 @@ def _prepare_line(image, upscale=3.0):
 class OcrEngine:
     def __init__(self):
         self._engine = None
+        self._fast_engine = None
+        self._deep_engine = None
         self._lock = threading.Lock()
         self.last_elapse = 0.0
 
     def _ensure(self):
         if self._engine is None:
             from rapidocr_onnxruntime import RapidOCR
-            # 识别模型统一用 PP-OCRv6 small：比自带的 mobile 模型又快又准（实测整屏 0.5s vs 1.2s）
+            # 主识别直接使用当前可用的最好模型（PP-OCRv5 server > PP-OCRv6 small > 自带）
             kwargs = {"intra_op_num_threads": 8, "inter_op_num_threads": 1}
-            if os.path.exists(STRONG_FAST_PATH):
-                kwargs["rec_model_path"] = STRONG_FAST_PATH
+            path = primary_rec_path()
+            if path:
+                kwargs["rec_model_path"] = path
             self._engine = RapidOCR(**kwargs)
         return self._engine
 
+    def _ensure_fast(self):
+        """数量标签用的小模型（PP-OCRv6 small），只读短数字，不拖慢主识别。"""
+        if self._fast_engine is None:
+            from rapidocr_onnxruntime import RapidOCR
+            kwargs = {"intra_op_num_threads": 8, "inter_op_num_threads": 1}
+            if os.path.exists(STRONG_FAST_PATH):
+                kwargs["rec_model_path"] = STRONG_FAST_PATH
+            self._fast_engine = RapidOCR(**kwargs)
+        return self._fast_engine
+
+    def _ensure_deep(self):
+        """后台整屏识别用的整图引擎：检测 + PP-OCRv5 server 识别（慢但最准）。"""
+        if self._deep_engine is None:
+            from rapidocr_onnxruntime import RapidOCR
+            kwargs = {"intra_op_num_threads": 8, "inter_op_num_threads": 1,
+                      "rec_batch_num": 8}
+            if os.path.exists(STRONG_REC_PATH):
+                kwargs["rec_model_path"] = STRONG_REC_PATH
+            self._deep_engine = RapidOCR(**kwargs)
+        return self._deep_engine
+
     def use_strong_rec(self):
-        """主识别是否已经在用 PP-OCRv6 模型。"""
-        return os.path.exists(STRONG_FAST_PATH)
+        """主识别是否已经在用专门的强识别模型（v5 server 或 v6 small）。"""
+        return primary_rec_path() is not None
+
+    def deep_primary(self):
+        """主识别是否已被迫用 PP-OCRv5 server（只有缺 v6 small 时才这样）。"""
+        return primary_rec_path() == STRONG_REC_PATH
 
     def recognize_line(self, image, upscale=3.0):
         """单行小字识别（暗卡名称条）：返回 (text, score)。"""
@@ -79,9 +121,15 @@ class OcrEngine:
         except Exception:
             pass
 
-    def recognize(self, image, scale=1.0, min_ratio=2.0, include_quantities=False):
-        """返回 [{'text','score','box':(x,y,w,h)}]，坐标相对传入图像。"""
-        engine = self._ensure()
+    def recognize(self, image, scale=1.0, min_ratio=2.0, include_quantities=False, deep=False,
+                  progress=None):
+        """返回 [{'text','score','box':(x,y,w,h)}]，坐标相对传入图像。
+
+        deep=True 时整屏文字（含数量标签）全部直接使用 PP-OCRv5 server 模型识别，
+        不再先用快模型分流；progress 为可选回调 function(0~1)。
+        """
+        use_deep = bool(deep) and os.path.exists(STRONG_REC_PATH)
+        engine = self._ensure_deep() if use_deep else self._ensure()
         if scale and abs(scale - 1.0) > 0.01:
             w, h = image.size
             image = image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
@@ -133,9 +181,45 @@ class OcrEngine:
                     quantity_crops.append(crop)
                     rec_boxes.append(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
                                               dtype=np.float32))
-            rec, _ = engine.text_rec(crops)
-            if quantity_crops:
-                quantity_rec, _ = engine.text_rec(quantity_crops)
+            if use_deep:
+                # 后台识别：所有文字行（名称、等级文字、数量标签）全部直接用 PP-OCRv5 server 模型，
+                # 不再先用快模型分流；分块识别以便反馈进度。
+                all_crops = list(crops) + list(quantity_crops)
+                all_rec = []
+                chunk = 8
+                done = 0
+                for start in range(0, len(all_crops), chunk):
+                    part = all_crops[start:start + chunk]
+                    try:
+                        part_rec, _ = engine.text_rec(part)
+                    except Exception:
+                        part_rec = []
+                    for i in range(len(part)):
+                        try:
+                            all_rec.append(part_rec[i])
+                        except Exception:
+                            all_rec.append(["", 0.0])
+                    done += len(part)
+                    if progress is not None:
+                        try:
+                            progress(done / float(max(1, len(all_crops))))
+                        except Exception:
+                            pass
+                rec = all_rec[:len(crops)]
+                quantity_rec = all_rec[len(crops):]
+            else:
+                rec, _ = engine.text_rec(crops)
+                quantity_rec = []
+                if quantity_crops:
+                    # 数量标签都是短数字；主识别已是 v6 small 时直接复用同一引擎
+                    try:
+                        if primary_rec_path() == STRONG_FAST_PATH:
+                            quantity_rec, _ = engine.text_rec(quantity_crops)
+                        else:
+                            quantity_rec, _ = self._ensure_fast().text_rec(quantity_crops)
+                    except Exception:
+                        quantity_rec, _ = engine.text_rec(quantity_crops)
+            if quantity_rec:
                 rec.extend(quantity_rec or [])
         self.last_elapse = (time.perf_counter() - start) * 1000
 
@@ -175,15 +259,16 @@ class StrongRec:
         self.last_ms = 0.0
 
     def available(self):
-        return os.path.exists(STRONG_FAST_PATH)
+        return primary_rec_path() is not None
 
     def deep_available(self):
-        """可选的超大模型（PP-OCRv5 server，约 1.5~2 秒一张），只有放了模型文件才有。"""
+        """PP-OCRv5 server 深识别模型是否存在（约 1.5~2 秒一张）。"""
         return os.path.exists(STRONG_REC_PATH)
 
     def _ensure(self, tier="fast"):
         if tier in self._engines:
             return self._engines[tier]
+        # fast = PP-OCRv6 small（约 0.1 秒/行）；strong = PP-OCRv5 server（约 1.5~3 秒/行，更准）
         path = STRONG_FAST_PATH if tier == "fast" else STRONG_REC_PATH
         if not os.path.exists(path):
             return None
@@ -251,17 +336,25 @@ class OcrRunner:
             return
         self.strong.warmup()
 
-    def recognize_line(self, image, tier="fast"):
-        """暗卡名称条专用单行识别，返回 (text, score)。
+    def uses_deep_primary(self):
+        """主识别是否已经是 PP-OCRv5 server（此时单行识别无需再换模型）。"""
+        try:
+            return bool(self.rapid.deep_primary())
+        except Exception:
+            return False
 
-        主识别已经用 PP-OCRv6 模型时直接复用它，省一份内存；只有装了可选超大模型
-        且要求 tier="strong" 时才走另一份引擎。
+    def recognize_line(self, image, tier="fast"):
+        """单行识别，返回 (text, score)。
+
+        tier="fast" 用主识别同一份 PP-OCRv6 small（约 0.1 秒）；
+        tier="strong" 用 PP-OCRv5 server 深识别（约 2~3 秒，只在精修/兜底时调用）。
         """
         if tier == "fast" and self.rapid.use_strong_rec():
             return self.rapid.recognize_line(image)
         return self.strong.recognize(image, tier=tier)
 
-    def recognize(self, image, include_quantities=False, scale=None):
+    def recognize(self, image, include_quantities=False, scale=None, deep=False, progress=None):
         scale = float(scale if scale is not None else self.settings.get("ocr_scale", 1.0) or 1.0)
         with self._lock:
-            return self.rapid.recognize(image, scale=scale, include_quantities=include_quantities)
+            return self.rapid.recognize(image, scale=scale, include_quantities=include_quantities,
+                                        deep=deep, progress=progress)

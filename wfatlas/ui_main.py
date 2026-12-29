@@ -19,7 +19,7 @@ from .overlay import Overlay
 from .state import (RELIC_STATES, STATUS_COLOR, STATUS_LABEL, STATUS_MASTERED, STATUS_OWNED,
                     STATUS_UNKNOWN, State)
 from .ui_cards import CardGrid
-from .ui_collect import CollectPanel, ReviewWindow
+from .ui_collect import CollectPanel, ReviewWindow, ask_conflict_choices, ask_uncertain_choices
 from .ui_pick import ScreenSnip
 
 BG = "#f4f0e8"
@@ -451,8 +451,9 @@ class App:
     # ---------- 手动框选识别 ----------
     def open_region_picker(self):
         """整屏冻结，让用户框选一块区域后识别，结果填进核对窗。"""
-        self.engine.disable()
+        self.collect.abort_capture()
         self.collect.stop_auto()
+        self.engine.disable()
         ScreenSnip(self, self._snip_done)
 
     def _snip_done(self, crop, offset, screen):
@@ -476,21 +477,31 @@ class App:
                     up = max(2.0, min(3.2, 1400.0 / max(1, crop.width)))
                 big = crop.resize((max(1, int(crop.width * up)), max(1, int(crop.height * up))))
                 lines = self.engine.ocr.recognize(big, include_quantities=True, scale=1.0)
+                from .mastery_scan import drop_overlay_labels
+                lines = drop_overlay_labels(lines)
                 self._snip_progress(45, "文字识别完成，正在核对暗卡…")
                 from . import card_state
-                # 只有开启图标匹配（针对暗卡）时才做暗卡增强和后面的复核，否则只走基础文字识别
+                from .mastery_scan import card_blocks, is_card_name_line
+                # 先把 OCR 行按卡片聚成组：一张卡上的名称、最高等级/无等级、数量等算同一张卡，
+                # 只对“名称条发暗”的卡片做增强识别，进度也按卡片张数统计。
+                boxed_lines = [line for line in lines
+                               if line.get("box") and not line.get("quantity_zone")]
+                values = card_state.score_many(big, [line["box"] for line in boxed_lines])
+                score_by_line = {id(line): value for line, value in zip(boxed_lines, values)}
+                dark_cards = []
                 if icon_augment:
-                    # 先看哪些卡是暗卡，只对这些区域做增强识别，既省时间又不漏暗卡
-                    values = card_state.score_many(big, [line["box"] for line in lines if line.get("box")])
-                    dark_boxes = [line["box"] for line, value in
-                                  zip([l for l in lines if l.get("box")], values)
-                                  if value is not None and value <= 0.12]
-                else:
-                    dark_boxes = []
-                if dark_boxes and icon_augment:
-                    self._snip_progress(60, f"正在强化识别 {len(dark_boxes)} 张暗卡…")
+                    for block in card_blocks(boxed_lines, up):
+                        names = [line for line in block if is_card_name_line(line)]
+                        if not names:
+                            continue
+                        primary = max(names, key=lambda l: len("".join((l.get("text") or "").split())))
+                        value = score_by_line.get(id(primary))
+                        if value is not None and value <= 0.12:
+                            dark_cards.append(names)
+                if dark_cards and icon_augment:
+                    total = min(40, len(dark_cards))
+                    self._snip_progress(60, f"正在强化识别 {total} 张暗卡…")
                     try:
-                        line_by_box = {line["box"]: line for line in lines if line.get("box")}
                         strong_ok = (bool(self.settings.get("strong_rec_enabled", True))
                                      and self.engine.ocr.strong.available())
                         from .mastery_scan import _is_equip, _is_scan
@@ -503,53 +514,50 @@ class App:
                             return self.engine.matcher.match_line(
                                 text, None, accept=accept) is not None
 
-                        # 超大模型（约 2 秒一张）默认关闭，只有装了模型且在设置里开启才兜底
-                        deep_ok = (bool(self.settings.get("strong_rec_deep", False))
-                                   and self.engine.ocr.strong.deep_available())
-                        strong_left = 3 if deep_ok else 0
-                        strong_deadline = time.perf_counter() + 4.0
-                        total = min(40, len(dark_boxes))
-                        for index, box in enumerate(dark_boxes[:40], start=1):
-                            line = line_by_box.get(box)
-                            if line is None:
-                                continue
-                            bx, by, bw, bh = box
-                            # 只裁名称条本身并留一点余量，放大交给强模型
-                            left = int(max(0, bx - 6))
-                            right = int(min(big.width, bx + bw + 6))
-                            top = int(max(0, by - 4))
-                            bottom = int(min(big.height, by + bh + 4))
-                            if right - left < 16 or bottom - top < 8:
-                                continue
-                            piece = big.crop((left, top, right, bottom))
-                            if strong_ok:
-                                text, score = self.engine.ocr.recognize_line(piece)
-                                if usable(text) and score >= 0.35:
-                                    line["text"] = text
-                                    line["score"] = max(float(line.get("score") or 0), score)
-                                    line["via"] = "暗卡强识别"
-                                elif strong_left > 0 and time.perf_counter() < strong_deadline:
-                                    strong_left -= 1
-                                    text2, score2 = self.engine.ocr.recognize_line(
-                                        piece, tier="strong")
-                                    if usable(text2) and score2 >= 0.3:
-                                        line["text"] = text2
-                                        line["score"] = max(float(line.get("score") or 0), score2)
-                                        line["via"] = "暗卡深识别"
-                            else:
-                                # 没有强模型时退回普通模型增强识别
-                                from PIL import ImageEnhance, ImageOps
-                                alt = ImageOps.autocontrast(piece.convert("L"), cutoff=1)
-                                alt = ImageEnhance.Contrast(alt).enhance(2.2).convert("RGB")
-                                alt = alt.resize((alt.width * 2, alt.height * 2))
-                                extra = self.engine.ocr.recognize(alt, include_quantities=False,
-                                                                  scale=1.0)
-                                if extra and extra[0].get("text"):
-                                    line["text"] = extra[0]["text"]
-                            if index % 8 == 0 and index < total:
+                        # PP-OCRv5 server 深识别：模型已放进 assets/models 就自动启用；
+                        # 单行约 5~15 秒，每屏最多精修 1 行，避免框选识别卡太久。
+                        deep_ok = self.engine.ocr.strong.deep_available()
+                        strong_left = 1 if deep_ok else 0
+                        strong_deadline = time.perf_counter() + 6.0
+                        for card_index, names in enumerate(dark_cards[:40], start=1):
+                            for line in names:
+                                bx, by, bw, bh = line["box"]
+                                # 只裁名称条本身并留一点余量，放大交给强模型
+                                left = int(max(0, bx - 6))
+                                right = int(min(big.width, bx + bw + 6))
+                                top = int(max(0, by - 4))
+                                bottom = int(min(big.height, by + bh + 4))
+                                if right - left < 16 or bottom - top < 8:
+                                    continue
+                                piece = big.crop((left, top, right, bottom))
+                                if strong_ok:
+                                    text, score = self.engine.ocr.recognize_line(piece)
+                                    if usable(text) and score >= 0.35:
+                                        line["text"] = text
+                                        line["score"] = max(float(line.get("score") or 0), score)
+                                        line["via"] = "暗卡强识别"
+                                    elif strong_left > 0 and time.perf_counter() < strong_deadline:
+                                        strong_left -= 1
+                                        text2, score2 = self.engine.ocr.recognize_line(
+                                            piece, tier="strong")
+                                        if usable(text2) and score2 >= 0.3:
+                                            line["text"] = text2
+                                            line["score"] = max(float(line.get("score") or 0), score2)
+                                            line["via"] = "暗卡深识别"
+                                else:
+                                    # 没有强模型时退回普通模型增强识别
+                                    from PIL import ImageEnhance, ImageOps
+                                    alt = ImageOps.autocontrast(piece.convert("L"), cutoff=1)
+                                    alt = ImageEnhance.Contrast(alt).enhance(2.2).convert("RGB")
+                                    alt = alt.resize((alt.width * 2, alt.height * 2))
+                                    extra = self.engine.ocr.recognize(alt, include_quantities=False,
+                                                                      scale=1.0)
+                                    if extra and extra[0].get("text"):
+                                        line["text"] = extra[0]["text"]
+                            if card_index % 4 == 0 and card_index < total:
                                 self._snip_progress(
-                                    60 + min(10, index // 4),
-                                    f"正在强化识别暗卡 {index}/{total}…")
+                                    60 + min(10, card_index // 4),
+                                    f"正在强化识别暗卡 {card_index}/{total}…")
                     except Exception as exc:
                         logutil.log_exception("暗卡增强识别失败", exc)
                 ox, oy = offset
@@ -557,8 +565,16 @@ class App:
                     if line.get("box"):
                         bx, by, bw, bh = line["box"]
                         line["box"] = (bx / up + ox, by / up + oy, bw / up, bh / up)
+                try:
+                    from .mastery_scan import _is_equip, _is_inventory_item, strong_scan_unmatched_cells
+                    lines = strong_scan_unmatched_cells(
+                        screen, lines, self.engine.matcher,
+                        _is_inventory_item if mode_inventory else _is_equip,
+                        self.engine.ocr, max_cells=12)
+                except Exception as exc:
+                    logutil.log_exception("框选卡片格强识别失败", exc)
                 from . import card_state
-                from .mastery_scan import parse, parse_inventory, sort_screen_rows
+                from .mastery_scan import parse, parse_inventory, sort_screen_rows, split_card_grid, split_uncertain
                 if mode_inventory:
                     # 仓库模式：只识别部件 / 遗物 / 赋能，绝不产出战甲武器本体
                     rows = parse_inventory(lines, self.engine.matcher)
@@ -567,7 +583,9 @@ class App:
                     if rows:
                         from .arcane_rank import fill_arcane_ranks
                         fill_arcane_ranks(screen, rows)
+                    rows, conflicts = split_card_grid(rows)
                     rows = sort_screen_rows(rows)
+                    rows, uncertain = split_uncertain(rows)
                     groups = []
                     for row in rows:
                         if groups and abs(row["box"][1] - groups[-1][0]["box"][1]) <= max(8, row["box"][3] * 1.8):
@@ -577,6 +595,11 @@ class App:
                     for group in groups:
                         group.sort(key=lambda r: r["box"][0])
                     ordered = [row for group in groups for row in group]
+                    if conflicts or uncertain:
+                        self._snip_progress(100, f"识别完成：{len(ordered)} 项，有 {len(conflicts) + len(uncertain)} 项待确认")
+                        self.root.after(0, lambda r=ordered, c=conflicts, u=uncertain:
+                                        self._finish_manual_conflict(r, c, u))
+                        return
                     self._snip_progress(100, f"识别完成：{len(ordered)} 项")
                     self.root.after(0, lambda: self._apply_manual(ordered, groups))
                     return
@@ -649,8 +672,15 @@ class App:
                         self._icon_augment(screen, ordered, groups)
                     except Exception as exc:
                         logutil.log_exception("图标匹配补充失败", exc)
-                self._snip_progress(100, f"识别完成：{len(ordered)} 项")
-                self.root.after(0, lambda: self._apply_manual(ordered, groups))
+                ordered, conflicts = split_card_grid(ordered)
+                ordered, uncertain = split_uncertain(ordered)
+                if conflicts or uncertain:
+                    self._snip_progress(100, f"识别完成：{len(ordered)} 项，有 {len(conflicts) + len(uncertain)} 项待确认")
+                    self.root.after(0, lambda r=ordered, c=conflicts, u=uncertain:
+                                    self._finish_manual_conflict(r, c, u))
+                else:
+                    self._snip_progress(100, f"识别完成：{len(ordered)} 项")
+                    self.root.after(0, lambda: self._apply_manual(ordered, groups))
             except Exception as exc:
                 logutil.log_exception("框选识别失败", exc)
                 self.root.after(0, lambda e=exc: self.status_var.set(f"框选识别失败：{e}"))
@@ -759,6 +789,24 @@ class App:
                        "via": f"图标匹配（距离 {distance}）"}
                 group.append(row)
                 ordered.append(row)
+
+    def _group_rows_for_review(self, rows):
+        groups = []
+        for row in sorted(rows, key=lambda r: r["box"][1]):
+            if groups and abs(row["box"][1] - groups[-1][0]["box"][1]) <= max(8, row["box"][3] * 1.8):
+                groups[-1].append(row)
+            else:
+                groups.append([row])
+        for group in groups:
+            group.sort(key=lambda r: r["box"][0])
+        return groups
+
+    def _finish_manual_conflict(self, rows, conflicts, uncertain=None):
+        """手动框选 / 补扫时同格多结果或结果不确定：弹窗让用户确认后再进入核对清单。"""
+        chosen = ask_conflict_choices(self, conflicts) if conflicts else []
+        picked = ask_uncertain_choices(self, uncertain) if uncertain else []
+        final = sort_screen_rows(list(rows) + list(chosen) + list(picked))
+        self._apply_manual(final, self._group_rows_for_review(final))
 
     def _apply_manual(self, rows, groups):
         self.collect.pending.clear()
@@ -1069,7 +1117,6 @@ class App:
         form.pack(fill="x", padx=16)
         self.var_toggle = tk.StringVar(value=self.settings.get("hotkey_toggle", "f8"))
         self.var_calib = tk.StringVar(value=self.settings.get("hotkey_calibrate", "f9"))
-        self.var_scroll = tk.StringVar(value=self.settings.get("hotkey_scroll", "f7"))
         self.var_interval = tk.IntVar(value=int(self.settings.get("scan_interval_ms", 1200)))
         self.var_warn = tk.IntVar(value=int(self.settings.get("warn_no_detect_sec", 10)))
         self.var_scale = tk.DoubleVar(value=float(self.settings.get("ocr_scale", 1.0)))
@@ -1089,7 +1136,6 @@ class App:
 
         add_row("采集快捷键", self.var_toggle)
         add_row("校准快捷键", self.var_calib)
-        add_row("滚轮快捷键", self.var_scroll)
         add_row("扫描间隔(ms)", self.var_interval)
         add_row("无检测提醒(s)", self.var_warn)
         add_row("OCR 缩放", self.var_scale)
@@ -1673,29 +1719,6 @@ class App:
             return
         if action == "toggle":
             self._toggle_scan()
-        elif action == "scroll":
-            self._toggle_auto_scroll()
-
-    def _toggle_auto_scroll(self):
-        """滚轮快捷键：只开启 / 关闭自动滚动，不改变采集状态。"""
-        key = str(self.settings.get("hotkey_scroll", "f7")).upper()
-        logutil.log(f"切换自动滚动：当前 auto_scrolling={self.engine.auto_scrolling} "
-                    f"采集={self.engine.is_enabled}")
-        if self.engine.auto_scrolling:
-            self.engine.stop_auto_scroll(f"已手动关闭自动滚动（{key}）")
-            self.collect.stop_auto()
-            self.status_var.set(f"自动滚动已关闭，采集仍在继续（{key} 可再次开启）")
-            return
-        region, hwnd = capture.target_region(self.settings)
-        logutil.log(f"游戏窗口 hwnd={hwnd} region={region}")
-        if not hwnd:
-            self.status_var.set("未找到游戏窗口，请先切到游戏窗口化全屏")
-            return
-        if not self.engine.is_enabled:
-            self.status_var.set("请先按采集快捷键开始采集，再按此键开启自动滚动")
-            return
-        self.collect.start_auto()
-        self.status_var.set(f"自动滚动已开启：识别完一屏才滚一屏，到底自动关闭，再按 {key} 可手动关闭")
 
     def _toggle_scan(self):
         """F8：打开 / 关闭逐行核对窗。"""
@@ -1740,6 +1763,14 @@ class App:
     def set_recognition_mode(self, mode):
         """由 F8 核对窗右上角的模式选择调用：精通模式 / 仓库模式。"""
         mode = "inventory" if mode == "inventory" else "mastery"
+        if self.collect.capture_running or self.collect.session is not None:
+            self.status_var.set("滚动截屏识别 / 后台识别进行中，暂不能切换识别模式")
+            if self.review is not None:
+                try:
+                    self.review.mode_var.set(self.engine.screen_mode)
+                except Exception:
+                    pass
+            return
         self.engine.set_screen_mode(mode)
         self.settings["recognition_mode"] = mode
         try:
@@ -1817,6 +1848,34 @@ class App:
         self.root.after(120, self._poll)
 
     def _handle_result(self, result):
+        conflicts = getattr(result, "conflicts", None)
+        if conflicts:
+            # 同一卡片位置出现多个识别结果：引擎已暂停滚动与识别，先让用户选择
+            self.status_var.set("同一卡片位置识别出多个结果，已暂停，请确认（确认后继续）")
+            try:
+                chosen = ask_conflict_choices(self, conflicts)
+                if chosen:
+                    result.matches = list(result.matches or []) + list(chosen)
+            finally:
+                result.conflicts = []
+                try:
+                    self.engine.resolve_conflict()
+                except Exception:
+                    pass
+        uncertain = getattr(result, "uncertain", None)
+        if uncertain:
+            # 不确定的识别结果（模糊匹配/低置信度）：不擅自发配，弹窗让用户确认或跳过
+            self.status_var.set("有不确定的识别结果，已暂停，请确认（确认后继续）")
+            try:
+                chosen = ask_uncertain_choices(self, uncertain)
+                if chosen:
+                    result.matches = list(result.matches or []) + list(chosen)
+            finally:
+                result.uncertain = []
+                try:
+                    self.engine.resolve_conflict()
+                except Exception:
+                    pass
         # 最近识别结果列表只是辅助展示，出错不能影响清单累积与浮层刷新
         try:
             self._update_recog_list(result)
@@ -1959,7 +2018,6 @@ class App:
         try:
             self.settings["hotkey_toggle"] = self.var_toggle.get().strip().lower() or "f8"
             self.settings["hotkey_calibrate"] = self.var_calib.get().strip().lower() or "f9"
-            self.settings["hotkey_scroll"] = self.var_scroll.get().strip().lower() or "f7"
             self.settings["scan_interval_ms"] = max(300, int(self.var_interval.get()))
             self.settings["warn_no_detect_sec"] = max(3, int(self.var_warn.get()))
             self.settings["ocr_scale"] = max(0.5, min(2.0, float(self.var_scale.get())))

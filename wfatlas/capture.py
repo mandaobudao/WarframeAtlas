@@ -26,6 +26,9 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 # 打开后窗口只会从屏幕捕获里消失（防止识别时扫到自己的界面），不接触游戏进程或数据。
 _hide_from_capture = False
 _capture_windows = []
+# 始终对截图/录屏隐形的窗口（程序自己的标注层：防止“已精通/已获得/未获得”等
+# 标注文字被截进画面，挡住或干扰物品名称识别）
+_always_hidden_windows = []
 
 
 def _apply_capture_affinity(window):
@@ -34,11 +37,29 @@ def _apply_capture_affinity(window):
     user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE if _hide_from_capture else WDA_NONE)
 
 
+def _apply_always_hidden(window):
+    window.update_idletasks()
+    hwnd = int(window.wm_frame(), 16)
+    user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+
+
+def hide_from_capture_always(window):
+    """让该窗口始终不出现在截图/录屏里（标注层专用，不受顶部开关影响）。"""
+    if window not in _always_hidden_windows:
+        _always_hidden_windows.append(window)
+    try:
+        _apply_always_hidden(window)
+    except Exception:
+        pass
+
+
 def set_hide_from_capture(enabled):
     """全局开关：窗口是否对截图/录屏隐形。切换后立刻应用到已登记的所有窗口。"""
     global _hide_from_capture
     _hide_from_capture = bool(enabled)
     for window in list(_capture_windows):
+        if window in _always_hidden_windows:
+            continue
         try:
             _apply_capture_affinity(window)
         except Exception:
@@ -52,7 +73,14 @@ def exclude_from_capture(window):
     """登记本程序窗口：开关打开时不出现在截图/录屏里，关闭时照常可截屏。
 
     只影响截图/录屏，窗口在屏幕上照常显示，不接触游戏进程或数据。
+    标注层已在 always 列表里的，始终保持隐形。
     """
+    if window in _always_hidden_windows:
+        try:
+            _apply_always_hidden(window)
+        except Exception:
+            pass
+        return
     if window not in _capture_windows:
         _capture_windows.append(window)
     try:

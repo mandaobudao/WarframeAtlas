@@ -37,6 +37,10 @@ class ScanResult:
         self.scroll_note = ""
         self.cached = False
         self.groups = []
+        # 同一卡片位置识别出多个不同物品：候选列表，等用户在界面选择后才继续
+        self.conflicts = []
+        # 不确定的识别结果（模糊匹配/低置信度）：等用户在界面确认后才继续
+        self.uncertain = []
 
 
 class RecognitionEngine(threading.Thread):
@@ -62,6 +66,9 @@ class RecognitionEngine(threading.Thread):
                             else "mastery")
         # 界面处理完一屏结果后通知引擎，确保先显示识别结果再滚动
         self._display_ack = threading.Event()
+        # 卡片格冲突（同一位置多个识别结果）时：暂停滚动和识别，等用户确认后再继续
+        self._conflict_ack = threading.Event()
+        self.awaiting_conflict = False
         # 自动巡检：识别完一屏才滚动一屏，绝不先滚动再识别
         self.auto_scroll = threading.Event()
         self._scroll_method = None
@@ -97,6 +104,8 @@ class RecognitionEngine(threading.Thread):
         self.last_detect_at = time.time()
         self.warned = False
         self.reached_bottom = False
+        self._conflict_ack.clear()
+        self.awaiting_conflict = False
         self.screen_mode = ("inventory" if self.settings.get("recognition_mode") == "inventory"
                             else "mastery")
         self.enabled.set()
@@ -109,14 +118,22 @@ class RecognitionEngine(threading.Thread):
         self._scroll_seen = set()
         self._scroll_empty = 0
         self.reached_bottom = False
+        self._conflict_ack.clear()
+        self.awaiting_conflict = False
         logutil.log(f"识别模式切换为 {self.screen_mode}")
 
     def notify_displayed(self):
         """界面线程处理完一屏结果后调用，通知引擎可以开始计时滚动。"""
         self._display_ack.set()
 
+    def resolve_conflict(self):
+        """用户在冲突选择窗里确认后调用：放行引擎，继续滚动/识别。"""
+        self._conflict_ack.set()
+
     def disable(self):
         self.enabled.clear()
+        self._conflict_ack.set()
+        self.awaiting_conflict = False
         self.auto_scroll.clear()
 
     @property
@@ -143,6 +160,8 @@ class RecognitionEngine(threading.Thread):
         self._scroll_idle = 0
         self._scroll_empty = 0
         self.reached_bottom = False
+        self._conflict_ack.clear()
+        self.awaiting_conflict = False
         if self.screen_mode not in ("mastery", "inventory"):
             self.screen_mode = ("inventory" if self.settings.get("recognition_mode") == "inventory"
                                 else "mastery")
@@ -153,10 +172,52 @@ class RecognitionEngine(threading.Thread):
         if note:
             self._scroll_note = note
         self.auto_scroll.clear()
+        self._conflict_ack.set()
+        self.awaiting_conflict = False
 
     @property
     def auto_scrolling(self):
         return self.auto_scroll.is_set()
+
+    @staticmethod
+    def _collect_unmatched(lines, rows, conflicts):
+        """OCR 行里没落在任何已识别/冲突卡片位置上的文字（用于发现缺失图鉴条目）。"""
+        boxes = []
+        for row in list(rows or []):
+            if row.get("box"):
+                boxes.append(tuple(row["box"]))
+        for conflict in list(conflicts or []):
+            for cand in conflict.get("candidates") or []:
+                if cand.get("box"):
+                    boxes.append(tuple(cand["box"]))
+
+        def near(box):
+            x, y, w, h = box
+            cx, cy = x + w / 2.0, y + h / 2.0
+            for bx, by, bw, bh in boxes:
+                if (abs(cx - (bx + bw / 2.0)) <= max(46.0, w * 0.6)
+                        and abs(cy - (by + bh / 2.0)) <= max(40.0, h * 2.6)):
+                    return True
+            return False
+
+        noise = {"仓库", "出售", "名称", "搜索", "全部", "返回", "总计", "圣装部件",
+                 "已精通", "已获得", "未获得", "未识别", "最高等级", "无等级"}
+        out = []
+        for line in lines or []:
+            box = line.get("box")
+            text = (line.get("text") or "").strip()
+            flat = text.replace(" ", "").replace("|", "").replace("｜", "")
+            if not box or line.get("quantity_zone") or len(flat) < 2:
+                continue
+            if flat in noise or near(box):
+                continue
+            if any(word in flat for word in ("识别屏幕", "停止滚动", "确认并写入", "库模式",
+                                             "模式：", "模式:", "选择你仓库", "识别中")):
+                continue
+            if all(ch.isdigit() or ch in "x×,.%" for ch in flat):
+                continue
+            out.append(line)
+        return out
 
     def _after_scan_scroll(self, result):
         """滚动必须在 OCR 与名称匹配全部结束之后执行，避免半屏翻页导致漏识别。
@@ -168,6 +229,20 @@ class RecognitionEngine(threading.Thread):
         # 否则第一屏识别较慢时会让人感觉还没识别完就滚走了
         if not self._display_ack.wait(4.0):
             logutil.log("自动滚动：等待界面显示本屏结果超时，已继续")
+        # 有待用户确认的结果（同格多物品冲突 / 不确定的模糊匹配）：暂停滚动与识别
+        conflicts = getattr(result, "conflicts", None)
+        uncertain = getattr(result, "uncertain", None)
+        if conflicts or uncertain:
+            self.awaiting_conflict = True
+            self._scroll_note = "有待确认的识别结果，已暂停滚动与识别，等待确认…"
+            logutil.log(f"待确认：冲突 {len(conflicts or [])} 处，不确定结果 {len(uncertain or [])} 条，暂停自动滚动等待确认")
+            while (not self._conflict_ack.is_set() and self.auto_scroll.is_set()
+                   and not self._stop.is_set()):
+                self._conflict_ack.wait(0.1)
+            self.awaiting_conflict = False
+            if not self.auto_scroll.is_set() or self._stop.is_set():
+                return
+            self._scroll_note = ""
         self._scroll_screens += 1
         # 当前这屏没识别到任何内容时先保持不动重试，绝不在没识别完当前屏时就开始滚动
         if not result.ok and not result.matches and not result.labels:
@@ -218,6 +293,7 @@ class RecognitionEngine(threading.Thread):
         notches = -min(2, max(1, abs(raw_notches)))
         ok = auto_scroll.advance(result.hwnd, method, notches)
         logutil.log(f"第 {self._scroll_screens} 屏识别 {len(ids)} 项（新增 {len(fresh)}），"
+                    f"耗时 {float(getattr(result, 'total_ms', 0.0) or 0) / 1000.0:.1f}s，"
                     f"滚动 method={method} notches={notches} 结果={ok}")
         if not ok:
             self.auto_scroll.clear()
@@ -239,6 +315,9 @@ class RecognitionEngine(threading.Thread):
                 result = ScanResult()
                 result.message = f"识别异常：{exc}"
             self.last_result = result
+            if getattr(result, "conflicts", None) or getattr(result, "uncertain", None):
+                # 新一轮待确认（冲突或不确定结果）：先清掉旧确认，等用户选完再放行
+                self._conflict_ack.clear()
             result.auto_scroll_enabled = self.auto_scroll.is_set()
             result.scroll_note = self._scroll_note
             self._display_ack.clear()
@@ -360,13 +439,16 @@ class RecognitionEngine(threading.Thread):
         result.labels = labels
         return result
 
-    def _scan_mastery(self, result, image, t0, t1):
+    def _scan_mastery(self, result, image, t0, t1, deep=False, background=False, progress=None):
         """配备界面：实时在物品右上角标注 已精通 / 未精通。
 
         只标注，不写本地状态；写入走“精通采集”页的确认流程。
         判定来源：卡片下方的“最高等级 / 无等级”文字 + 精通图标模板。
+        deep=True 时整屏文字（含数量标签）全部直接用 PP-OCRv5 server 模型（后台逐屏识别用）。
+        deep=False 是实时识别 / 自动滚动识别：普通模型为主 + PP-OCRv5 server 只做少量暗卡精修。
         """
-        from .mastery_scan import parse, parse_inventory, sort_screen_rows
+        from .mastery_scan import (drop_overlay_labels, parse, parse_inventory,
+                                   sort_screen_rows, split_card_grid, split_uncertain)
 
         # 识别模式完全由用户在 F8 核对窗右上角选择：仓库模式 / 精通模式，不做自动猜测
         inventory_mode = self.screen_mode == "inventory"
@@ -376,11 +458,18 @@ class RecognitionEngine(threading.Thread):
             ratio[1] = min(float(ratio[1]), 0.19)  # 覆盖仓库第一行部件的数量标签
         scan_image, offset = self._crop_for_scan(image, ratio)
         scale = float(self.settings.get("inventory_ocr_scale", 0.75)) if inventory_mode else None
-        lines = self.ocr.recognize(scan_image, include_quantities=True, scale=scale)
+        include_quantities = True if not deep else inventory_mode
+        lines = self.ocr.recognize(scan_image, include_quantities=include_quantities,
+                                   scale=scale, deep=deep, progress=progress)
+        # 兜底：把误截进来的“已精通 / 已获得 / 未获得”等标注文字丢掉
+        lines = drop_overlay_labels(lines)
         t2 = time.perf_counter()
         result.ocr_ms = (t2 - t1) * 1000
         result.ocr_lines = len(lines)
-        result.engine_name = self.ocr.engine_used
+        if deep:
+            result.engine_name = "后台识别（PP-OCRv5 server 整屏识别）"
+        else:
+            result.engine_name = self.ocr.engine_used
 
         ox, oy = offset
         for line in lines:
@@ -390,46 +479,95 @@ class RecognitionEngine(threading.Thread):
 
         # 是否开启暗卡强化完全跟随核对窗里的「暗卡强化（图标+强识别）」勾选状态
         use_augment = bool(self.settings.get("icon_augment", True))
+        # 实时 / 自动滚动识别：普通模型为主，每屏最多用 PP-OCRv5 server 精修 1 行，
+        # 避免 server 单行较慢导致一屏识别太久、自动滚动看起来卡住不滚。
+        deep_budget = 0
+        if not deep:
+            try:
+                if (self.ocr.strong.deep_available()
+                        and not getattr(self.ocr, "uses_deep_primary", lambda: False)()):
+                    deep_budget = 1
+            except Exception:
+                deep_budget = 0
         # 暗卡强化：对名称条发暗的卡片单独放大做单行强识别，宁可慢一点也要认准暗卡
-        if use_augment and lines:
+        # 后台整屏识别已经是 PP-OCRv5 server，不再重复做暗卡强化
+        if use_augment and lines and not deep:
             try:
                 from . import card_state
-                from .mastery_scan import _is_equip, _is_scan
+                from .mastery_scan import (card_blocks, is_card_name_line,
+                                           _is_equip, _is_scan)
                 accept = _is_scan if inventory_mode else _is_equip
-                boxes = [line["box"] for line in lines
+                boxed = [line for line in lines
                          if line.get("box") and not line.get("quantity_zone")]
-                scores = card_state.score_many(image, boxes)
-                line_by_box = {line["box"]: line for line in lines if line.get("box")}
-                enhanced = 0
-                for box, sc in zip(boxes, scores):
-                    if sc is None or sc > 0.12 or enhanced >= 40:
+                score_map = {}
+                if boxed:
+                    scores = card_state.score_many(image, [line["box"] for line in boxed])
+                    score_map = {id(line): sc for line, sc in zip(boxed, scores)}
+                enhanced_cards = 0
+                deep_used_count = 0
+                deep_left = deep_budget
+                max_dark = 40
+                for block in card_blocks(boxed, 1.0):
+                    if enhanced_cards >= max_dark:
+                        break
+                    name_lines = [line for line in block if is_card_name_line(line)]
+                    if not name_lines:
                         continue
-                    line = line_by_box.get(box)
-                    if line is None:
+                    primary = max(name_lines, key=lambda l: len("".join((l.get("text") or "").split())))
+                    sc = score_map.get(id(primary))
+                    if sc is None or sc > 0.12:
                         continue
-                    text = line.get("text") or ""
-                    matched = self.matcher.match_line(text, None, accept=accept) is not None
-                    if matched and float(line.get("score") or 0) >= 0.85:
-                        continue
-                    bx, by, bw, bh = box
-                    left = int(max(0, bx - 6))
-                    right = int(min(image.width, bx + bw + 6))
-                    top = int(max(0, by - 4))
-                    bottom = int(min(image.height, by + bh + 4))
-                    if right - left < 16 or bottom - top < 8:
-                        continue
-                    piece = image.crop((left, top, right, bottom))
-                    new_text, new_score = self.ocr.recognize_line(piece)
-                    enhanced += 1
-                    if (new_text and new_score >= 0.35
-                            and self.matcher.match_line(new_text, None, accept=accept) is not None):
-                        line["text"] = new_text
-                        line["score"] = max(float(line.get("score") or 0), new_score)
-                        line["via"] = "暗卡强识别"
-                if enhanced:
-                    logutil.log(f"暗卡强识别：{enhanced} 张")
+                    card_done = False
+                    for line in name_lines:
+                        text = line.get("text") or ""
+                        matched = self.matcher.match_line(text, None, accept=accept) is not None
+                        if matched and float(line.get("score") or 0) >= 0.85:
+                            continue
+                        bx, by, bw, bh = line["box"]
+                        left = int(max(0, bx - 6))
+                        right = int(min(image.width, bx + bw + 6))
+                        top = int(max(0, by - 4))
+                        bottom = int(min(image.height, by + bh + 4))
+                        if right - left < 16 or bottom - top < 8:
+                            continue
+                        piece = image.crop((left, top, right, bottom))
+                        new_text, new_score = self.ocr.recognize_line(piece)
+                        accepted = (new_text and new_score >= 0.35
+                                    and self.matcher.match_line(new_text, None, accept=accept) is not None)
+                        deep_used = False
+                        if not accepted and deep_left > 0:
+                            # 快模型认不出时用 PP-OCRv5 server 精修兜底（每屏限 1 行）
+                            deep_left -= 1
+                            deep_text, deep_score = self.ocr.recognize_line(piece, tier="strong")
+                            if (deep_text and deep_score >= 0.30
+                                    and self.matcher.match_line(deep_text, None, accept=accept) is not None):
+                                new_text, new_score, accepted, deep_used = deep_text, deep_score, True, True
+                        card_done = True
+                        if deep_used:
+                            deep_used_count += 1
+                        if accepted:
+                            line["text"] = new_text
+                            line["score"] = max(float(line.get("score") or 0), new_score)
+                            line["via"] = "暗卡深识别(PP-OCRv5)" if deep_used else "暗卡强识别"
+                    if card_done:
+                        enhanced_cards += 1
+                deep_budget = deep_left
+                if enhanced_cards:
+                    logutil.log(f"暗卡强识别：{enhanced_cards} 张卡片（PP-OCRv5 深识别 {deep_used_count} 行）")
             except Exception as exc:
                 logutil.log_exception("暗卡增强失败", exc)
+
+        # 长名称/断行/小字兜底：未用 server 整屏识别时，对拼接后仍匹配不上的卡片格用快模型放大重读；
+        # 如果暗卡阶段还没用完本次的 server 精修名额，这里继续用于失败卡片。
+        if not deep:
+            try:
+                from .mastery_scan import _is_equip, _is_inventory_item, strong_scan_unmatched_cells
+                accept_strong = _is_inventory_item if inventory_mode else _is_equip
+                lines = strong_scan_unmatched_cells(image, lines, self.matcher, accept_strong,
+                                                     self.ocr, max_cells=12,
+                                                     max_deep_cells=deep_budget)
+            except Exception as exc:
+                logutil.log_exception("卡片格强识别失败", exc)
 
         column_width = None
         if inventory_mode:
@@ -456,8 +594,26 @@ class RecognitionEngine(threading.Thread):
                         row["via"] = "名称条白底（已获得）"
         result.matches = rows
 
+        # 一个卡片区块只留一个识别结果；同一格出现多个不同物品时留给用户选择（conflicts）
+        rows, conflicts = split_card_grid(rows)
+        result.conflicts = conflicts
         # 严格按截图顺序排列：从上到下、同一行从左到右
         rows = sort_screen_rows(rows)
+        # 不确定的结果（模糊匹配/低置信度）不擅自写入，交给界面弹窗让用户确认
+        rows, uncertain = split_uncertain(rows)
+        result.uncertain = uncertain
+        if self.auto_scroll.is_set():
+            # 自动滚动识别中绝不弹窗阻断滚动（弹窗可能被全屏游戏挡住，导致只滚一屏就停住）：
+            # 同格多结果按默认候选（设计图优先 / 高分）继续，不确定结果本次跳过不写入。
+            if conflicts:
+                defaults = [c.get("default") for c in conflicts if c.get("default") is not None]
+                if defaults:
+                    rows = sort_screen_rows(rows + defaults)
+                logutil.log(f"自动滚动：同格多结果 {len(conflicts)} 处按默认候选继续，不中断滚动")
+                result.conflicts = []
+            if uncertain:
+                logutil.log(f"自动滚动：跳过 {len(uncertain)} 条不确定识别结果，不写入，继续滚动")
+                result.uncertain = []
         result.matches = rows
 
         # 按卡片所在行分组，供界面一行一行核对
@@ -543,6 +699,21 @@ class RecognitionEngine(threading.Thread):
             labels.append((lx, ly, text,
                            STATUS_MASTERED if mastered else STATUS_OWNED, r["item"]["id"]))
 
+        # 记录 OCR 读到但没匹配上图鉴的文字（日志 + 界面“未识别文本”），便于发现缺失/未本地化条目
+        try:
+            unmatched = self._collect_unmatched(lines, rows, conflicts)
+            result.unmatched = unmatched
+            sample = []
+            for line in unmatched:
+                text = (line.get("text") or "").strip()
+                if 2 <= len(text) and text not in sample:
+                    sample.append(text)
+                if len(sample) >= 8:
+                    break
+            if sample:
+                logutil.log("未匹配文本：" + " | ".join(sample))
+        except Exception:
+            pass
         t3 = time.perf_counter()
         result.match_ms = (t3 - t2) * 1000
         result.total_ms = (t3 - t0) * 1000

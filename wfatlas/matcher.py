@@ -199,8 +199,11 @@ class Matcher:
 
     @staticmethod
     def _wants_blueprint(text):
-        """屏幕文字本身提到设计图时，才允许匹配到设计图条目。"""
-        return any(word in text for word in ("设计图", "藍圖", "蓝图"))
+        """屏幕文字本身提到设计图时，才允许匹配到设计图条目。
+
+        OCR 常把“设计图”的“图”字漏读成“设计”，也要按设计图处理。
+        """
+        return any(word in text for word in ("设计", "藍圖", "蓝图"))
 
     @staticmethod
     def _acceptable(item, wants_blueprint):
@@ -300,8 +303,13 @@ class Matcher:
         pool = self._by_first.get(key[0], [])
         best_ratio = 0.0
         best_item = None
+        # 长设计图名（如“圣装三位一体头部神经光元 设计图”）常被 OCR 漏字，
+        # 允许差 4 个字并把相似度门槛降低一点；短名仍按原阈值，避免误配。
+        long_bp = bool(wants_blueprint and n >= 8)
+        max_len_diff = 4 if long_bp else 3
+        need_ratio = 0.72 if long_bp else self.threshold
         for name, item in pool:
-            if abs(len(name) - n) > 3:
+            if abs(len(name) - n) > max_len_diff:
                 continue
             if not self._ok(item, wants_blueprint, accept, raw):
                 continue
@@ -309,7 +317,7 @@ class Matcher:
             if ratio > best_ratio:
                 best_ratio = ratio
                 best_item = item
-        if best_item is not None and best_ratio >= self.threshold:
+        if best_item is not None and best_ratio >= need_ratio:
             best_name = normalize(best_item.get("zh") or best_item.get("en"))
             pos = key.find(best_name) if best_name else -1
             remainder = (key[:pos] + key[pos + len(best_name):]) if pos >= 0 else ""
@@ -349,6 +357,29 @@ class Matcher:
         if near is not None:
             return Match(near, 0.9, "同屏补字", text, None)
         return None
+
+    def candidates(self, text, accept=None, limit=6, min_ratio=0.45):
+        """给不确定的 OCR 文本列出相似候选（供用户手动确认，不直接发配）。"""
+        raw = self._clean(text)
+        key = normalize(raw)
+        if not key:
+            return []
+        wants_blueprint = self._wants_blueprint(raw)
+        pool = self._by_first.get(key[0], [])
+        scored, seen = [], set()
+        n = len(key)
+        for name, item in pool:
+            if abs(len(name) - n) > max(6, n // 2):
+                continue
+            if not self._ok(item, wants_blueprint, accept, raw):
+                continue
+            ratio = difflib.SequenceMatcher(None, key, name).ratio()
+            if ratio < min_ratio or item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            scored.append((ratio, item))
+        scored.sort(key=lambda pair: -pair[0])
+        return [(item, ratio) for ratio, item in scored[:limit]]
 
     def match_lines(self, lines):
         """对整屏 OCR 行做匹配，并按条目去重（保留最靠前、面积最大的框）。"""

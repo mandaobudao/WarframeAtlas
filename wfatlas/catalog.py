@@ -69,6 +69,79 @@ def normalize(text):
     return "".join(out)
 
 
+# 公开图鉴数据里少数新圣装条目未本地化（英文/半汉化）或缺战甲本体：
+# 按条目 id 修成国服中文名，并补齐缺失的圣装赤影狼母本体与 linkKey，
+# 保证这些部件能被识别、能在图鉴里显示并挂到母体下。
+PRIME_ZH_FIXES = {
+    "/Lotus/Types/Recipes/Weapons/CorvasPrimeBlueprint": "圣装黑鸦 设计图",
+    "/Lotus/Types/Recipes/Weapons/WeaponParts/GalariakPrimeBladeBlueprint": "圣装加拉亚刀刃 设计图",
+    "/Lotus/Types/Recipes/Weapons/WeaponParts/GalariakPrimeHandleBlueprint": "圣装加拉亚握柄 设计图",
+    "/Lotus/Types/Recipes/Weapons/LarkspurPrimeBlueprint": "圣装翠雀 设计图",
+    "/Lotus/Types/Recipes/Weapons/PerigalePrimeBlueprint": "圣装月面狂风 设计图",
+    "/Lotus/Types/Recipes/Weapons/WeaponParts/SagekPrimeBarrelBlueprint": "圣装杀格枪管 设计图",
+    "/Lotus/Types/Recipes/Weapons/WeaponParts/SagekPrimeReceiverBlueprint": "圣装杀格枪机 设计图",
+    "/Lotus/Types/Recipes/Weapons/SarofangPrimeBlueprint": "圣装沙罗之牙 设计图",
+    "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeBlueprint": "圣装赤影狼母 设计图",
+    "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeChassisBlueprint": "圣装赤影狼母机体 设计图",
+    "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeHelmetBlueprint": "圣装赤影狼母头部神经光元 设计图",
+    "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeSystemsBlueprint": "圣装赤影狼母系统 设计图",
+    # Odonata Prime（圣装陨蜓）与普通 Odonata（陨蜓）的蓝图为半英文名
+    "/Lotus/Types/Recipes/ArchwingRecipes/PrimeArchwing/PrimeArchwingBlueprint": "圣装陨蜓 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/PrimeArchwing/PrimeArchwingChassisBlueprint": "圣装陨蜓外甲 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/PrimeArchwing/PrimeArchwingSystemsBlueprint": "圣装陨蜓系统 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/PrimeArchwing/PrimeArchwingWingsBlueprint": "圣装陨蜓机翼 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StandardArchwing/StandardArchwingBlueprint": "陨蜓 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StandardArchwing/StandardArchwingChassisBlueprint": "陨蜓外甲 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StandardArchwing/StandardArchwingSystemsBlueprint": "陨蜓系统 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StandardArchwing/StandardArchwingWingsBlueprint": "陨蜓机翼 设计图",
+    # Spira / Nikana / Kavasa 项圈：蓝图名也叫成了英文
+    "/Lotus/Types/Recipes/Weapons/PrimeLiDaggerBlueprint": "圣装旋刃飞刀 设计图",
+    "/Lotus/Types/Recipes/Weapons/LiDaggerBlueprint": "旋刃飞刀 设计图",
+    "/Lotus/Types/Recipes/Weapons/PrimeNikanaBlueprint": "圣装侍刃 设计图",
+    "/Lotus/Types/Recipes/Weapons/ConvertKatanaBlueprint": "龙之侍刃 设计图",
+    "/Lotus/Types/Recipes/Kubrow/Collars/PrimeKubrowCollarABlueprint": "圣装喀婆萨库狛项圈 设计图",
+}
+
+VORUNA_PRIME_ID = "/Lotus/Powersuits/Werewolf/VorunaPrime"
+VORUNA_PART_LINKS = {
+    "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeChassisBlueprint":
+        "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeChassisComponent",
+    "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeHelmetBlueprint":
+        "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeHelmetComponent",
+    "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeSystemsBlueprint":
+        "/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeSystemsComponent",
+}
+
+
+def apply_catalog_fixes(items):
+    """修正公开数据里未本地化的圣装部件名，补齐缺失的圣装赤影狼母本体与 linkKey。"""
+    by_id = {it.get("id"): it for it in items if it.get("id")}
+    for item_id, zh in PRIME_ZH_FIXES.items():
+        it = by_id.get(item_id)
+        if it:
+            it["zh"] = zh
+    for item_id, link in VORUNA_PART_LINKS.items():
+        it = by_id.get(item_id)
+        if it and not it.get("linkKey"):
+            it["linkKey"] = link
+    main_bp = by_id.get("/Lotus/Types/Recipes/WarframeRecipes/VorunaPrimeBlueprint")
+    if main_bp is not None and not main_bp.get("linkKey"):
+        main_bp["linkKey"] = VORUNA_PRIME_ID
+    if VORUNA_PRIME_ID not in by_id:
+        items.append({
+            "id": VORUNA_PRIME_ID,
+            "uid": VORUNA_PRIME_ID,
+            "zh": "圣装赤影狼母",
+            "en": "Voruna Prime",
+            "cat": "战甲",
+            "sub": "Suits",
+            "mr": 0,
+            "drops": [],
+            "how": [],
+        })
+    return items
+
+
 class Catalog:
     def __init__(self, path=None):
         self.path = path or config.active_catalog_path()
@@ -91,6 +164,7 @@ class Catalog:
         }
         self.items = payload.get("items", [])
         self.items = [it for it in self.items if not self._is_noise(it)]
+        apply_catalog_fixes(self.items)
         self._merge_icons()
         self._ensure_frames()
         self.by_id = {it["id"]: it for it in self.items}

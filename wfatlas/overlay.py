@@ -61,9 +61,10 @@ class Overlay:
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-            # 标注层的截图可见性跟随“窗口对截图隐形”开关（默认允许截屏/录屏）
+            # 标注层始终对截图/录屏隐形：避免“已精通/已获得/未获得”等标记被截进画面、
+            # 盖住物品名称或干扰识别（主窗口、核对窗仍可被截屏/录屏）
             from . import capture
-            capture.exclude_from_capture(self.win)
+            capture.hide_from_capture_always(self.win)
             self._clickthrough_done = True
         except Exception:
             pass

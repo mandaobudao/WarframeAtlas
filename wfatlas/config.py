@@ -57,6 +57,8 @@ DEFAULT_SETTINGS = {
     "scan_mode": "mastery",
     "recognition_mode": "mastery",
     "window_topmost": False,
+    # F8 核对窗是否置顶；关闭后核对窗可以放到其他窗口后面
+    "review_topmost": True,
     "night_mode": False,
     # 窗口是否对截图/录屏隐形：默认关闭，保证系统截屏、录屏能正常拍到程序界面
     "window_hide_from_capture": False,
@@ -78,7 +80,7 @@ DEFAULT_SETTINGS = {
     "icon_threshold": 0.70,
     "icon_auto_mark": True,
     "strong_rec_enabled": True,
-    "strong_rec_deep": False,
+    "strong_rec_deep": True,
     "remember_account": "默认账号",
     "update_feed": "https://registry.npmmirror.com/warframe-items/latest",
 }
