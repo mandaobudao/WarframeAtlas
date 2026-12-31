@@ -574,7 +574,8 @@ class App:
                 except Exception as exc:
                     logutil.log_exception("框选卡片格强识别失败", exc)
                 from . import card_state
-                from .mastery_scan import parse, parse_inventory, sort_screen_rows, split_card_grid, split_uncertain
+                from .mastery_scan import (attach_dialog_crops, parse, parse_inventory,
+                                           sort_screen_rows, split_card_grid, split_uncertain)
                 if mode_inventory:
                     # 仓库模式：只识别部件 / 遗物 / 赋能，绝不产出战甲武器本体
                     rows = parse_inventory(lines, self.engine.matcher)
@@ -596,6 +597,7 @@ class App:
                         group.sort(key=lambda r: r["box"][0])
                     ordered = [row for group in groups for row in group]
                     if conflicts or uncertain:
+                        attach_dialog_crops(conflicts, uncertain, screen)
                         self._snip_progress(100, f"识别完成：{len(ordered)} 项，有 {len(conflicts) + len(uncertain)} 项待确认")
                         self.root.after(0, lambda r=ordered, c=conflicts, u=uncertain:
                                         self._finish_manual_conflict(r, c, u))
@@ -675,6 +677,7 @@ class App:
                 ordered, conflicts = split_card_grid(ordered)
                 ordered, uncertain = split_uncertain(ordered)
                 if conflicts or uncertain:
+                    attach_dialog_crops(conflicts, uncertain, screen)
                     self._snip_progress(100, f"识别完成：{len(ordered)} 项，有 {len(conflicts) + len(uncertain)} 项待确认")
                     self.root.after(0, lambda r=ordered, c=conflicts, u=uncertain:
                                     self._finish_manual_conflict(r, c, u))
@@ -688,7 +691,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _save_custom(self, name, desc, how):
-        path = os.path.join(os.path.dirname(config.active_catalog_path()), "custom_items.json")
+        path = config.CUSTOM_ITEMS_PATH
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -1084,6 +1087,7 @@ class App:
                             "4. 核对状态和数量后点“确认写入图鉴”才保存",
                  bg=PANEL, fg=SUB, font=FONT_SMALL, justify="left").pack(anchor="w", padx=16, pady=(6, 0))
 
+
         tk.Label(left, text="最近识别结果", bg=PANEL, fg=SUB, font=FONT_SMALL).pack(anchor="w", padx=16, pady=(16, 6))
         cols = ("name", "cat", "status", "via")
         self.recog_tree = ttk.Treeview(left, columns=cols, show="headings", height=9)
@@ -1150,6 +1154,7 @@ class App:
         ttk.Button(right, text="保存设置", style="Accent.TButton",
                    command=self._save_settings).pack(fill="x", padx=16, pady=(16, 6))
         ttk.Button(right, text="重置标注位置", command=self._reset_region).pack(fill="x", padx=16, pady=4)
+        ttk.Button(right, text="在线模型（可选）…", command=self._open_cloud_dialog).pack(fill="x", padx=16, pady=4)
         ttk.Button(right, text="更新图鉴数据（公开源）", command=self._update_catalog).pack(fill="x", padx=16, pady=4)
 
         data_row = tk.Frame(right, bg=PANEL)
@@ -1809,46 +1814,80 @@ class App:
 
     # ---------- 结果轮询 ----------
     def _poll(self):
-        # 快捷键动作只在主线程执行，避免后台线程直接调用 Tk 导致静默失败
-        while True:
-            try:
-                action = self._hotkey_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                self._run_hotkey(action)
-            except Exception as exc:
-                logutil.log_exception("快捷键动作执行失败", exc)
-                self.status_var.set(f"快捷键执行失败：{exc}")
-        latest = None
+        # 先预约下一轮，确保任何弹窗等待或异常都不会让 F8/主窗口恢复通道断掉；
+        # 用独立标记防止弹窗 wait_window 期间重复进入结果处理。
         try:
-            while True:
-                latest = self.engine.results.get_nowait()
-        except queue.Empty:
+            self.root.after(120, self._poll)
+        except Exception:
             pass
-        if latest is not None:
-            self._last_result = latest
+        try:
+            # 快捷键动作只在主线程执行，避免后台线程直接调用 Tk 导致静默失败
+            while True:
+                try:
+                    action = self._hotkey_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._run_hotkey(action)
+                except Exception as exc:
+                    logutil.log_exception("快捷键动作执行失败", exc)
+                    self.status_var.set(f"快捷键执行失败：{exc}")
+            now = time.time()
+            last_poll = getattr(self, "_last_poll_ts", 0.0)
+            if last_poll and now - last_poll > 3.0:
+                logutil.log(f"界面轮询停顿 {now - last_poll:.1f}s（已恢复）")
+            self._last_poll_ts = now
+            if getattr(self.collect, "_stop_pending", False):
+                busy = getattr(self.engine, "busy", None)
+                stopped = not (busy is not None and busy.is_set())
+                waited = now - float(getattr(self.collect, "_stop_requested_at", 0.0) or 0.0)
+                if stopped or waited >= 20.0:
+                    if not stopped:
+                        logutil.log(f"自动滚动：等待当前屏识别结束超过 {waited:.0f}s，强制停止")
+                    self.collect.finish_deferred_stop()
+            if getattr(self, "_handling_result", False):
+                return
+            latest = None
+            accept_result = (self.engine.is_enabled
+                             or bool(getattr(self.collect, "_stop_pending", False)))
             try:
-                self._handle_result(latest)
-            except Exception as exc:
-                logutil.log_exception("处理识别结果失败", exc)
-            finally:
-                # 通知引擎：本屏结果已经显示到界面，可以开始计时滚动
-                self.engine.notify_displayed()
-        now_enabled = self.engine.is_enabled
-        # 采集被关闭时兜底收起识别浮层，任何停止路径都不会残留“识别中”
-        if getattr(self, "_was_enabled", False) and not now_enabled:
-            try:
-                self.overlay.hide()
-            except Exception:
+                while True:
+                    item = self.engine.results.get_nowait()
+                    if accept_result:
+                        latest = item
+                    # 已停止/已禁用后残留的队列结果直接丢弃，避免停止后还弹确认框卡住界面
+            except queue.Empty:
                 pass
-        self._was_enabled = now_enabled
-        if now_enabled:
-            self._refresh_warning()
-        self.root.after(120, self._poll)
+            if latest is not None:
+                self._last_result = latest
+                self._handling_result = True
+                try:
+                    self._handle_result(latest)
+                except Exception as exc:
+                    logutil.log_exception("处理识别结果失败", exc)
+                finally:
+                    self._handling_result = False
+                    # 通知引擎：本屏结果已经显示到界面，可以开始计时滚动
+                    self.engine.notify_displayed()
+            now_enabled = self.engine.is_enabled
+            # 采集被关闭时兜底收起识别浮层，任何停止路径都不会残留“识别中”
+            if getattr(self, "_was_enabled", False) and not now_enabled:
+                try:
+                    self.overlay.hide()
+                except Exception:
+                    pass
+            self._was_enabled = now_enabled
+            if now_enabled:
+                self._refresh_warning()
+        except Exception as exc:
+            logutil.log_exception("轮询异常", exc)
 
     def _handle_result(self, result):
+        stop_pending = bool(getattr(self.collect, "_stop_pending", False))
         conflicts = getattr(result, "conflicts", None)
+        if conflicts and (not self.engine.is_enabled or stop_pending):
+            conflicts = []
+            result.conflicts = []
         if conflicts:
             # 同一卡片位置出现多个识别结果：引擎已暂停滚动与识别，先让用户选择
             self.status_var.set("同一卡片位置识别出多个结果，已暂停，请确认（确认后继续）")
@@ -1863,6 +1902,9 @@ class App:
                 except Exception:
                     pass
         uncertain = getattr(result, "uncertain", None)
+        if uncertain and (not self.engine.is_enabled or stop_pending):
+            uncertain = []
+            result.uncertain = []
         if uncertain:
             # 不确定的识别结果（模糊匹配/低置信度）：不擅自发配，弹窗让用户确认或跳过
             self.status_var.set("有不确定的识别结果，已暂停，请确认（确认后继续）")
@@ -1885,10 +1927,12 @@ class App:
             self._update_unmatched(result)
         except Exception as exc:
             logutil.log(f"更新未识别文本失败：{exc}")
-        if self.engine.is_enabled:
+        if self.engine.is_enabled or stop_pending:
+            # 等待当前屏识别结束时，最后这一屏的正常结果也要进清单
             self.collect.add_results(result.matches)
             self.collect.set_lines(result.groups)
-            self.collect.note_auto(result)
+            if not stop_pending:
+                self.collect.note_auto(result)
         note = result.scroll_note or ""
         if note != self._last_scroll_note:
             self._last_scroll_note = note
@@ -2043,6 +2087,20 @@ class App:
         self._bind_hotkeys()
         self.status_var.set("设置已保存")
 
+    def _open_cloud_dialog(self):
+        CloudModelDialog(self.root, self.settings, on_saved=self._on_cloud_saved)
+
+    def _on_cloud_saved(self):
+        if self.settings.get("cloud_enabled"):
+            self.status_var.set("在线模型已启用：「滚动截屏识别」将整屏交给在线模型")
+        else:
+            self.status_var.set("在线模型已关闭：「滚动截屏识别」只保存截图，可手动发给千问后导入")
+        try:
+            self.collect.var_cloud_on.set(bool(self.settings.get("cloud_enabled")))
+            self.collect._refresh_cloud_row()
+        except Exception:
+            pass
+
     def _on_account_change(self, _event=None):
         self.state.switch_account(self.account_var.get())
         self._refresh_tree()
@@ -2171,4 +2229,136 @@ class BindDialog:
             return
         item = self.items[sel[0]]
         self.on_bound(self.cn_text, item["id"])
+        self.win.destroy()
+
+
+class CloudModelDialog:
+    """在线模型设置：用户自带 Key，直连厂商，Key 只保存在本机。"""
+
+    PRESETS = (
+        ("DeepSeek 官方（deepseek-flash，支持图片）", "https://api.deepseek.com", "deepseek-flash"),
+        ("智谱 GLM-4V（有免费档）", "https://open.bigmodel.cn/api/paas/v4", "glm-4v-flash"),
+        ("阿里云百炼 通义（qwen-vl-ocr）", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-vl-ocr"),
+        ("火山方舟 豆包（模型填接入点 ID）", "https://ark.cn-beijing.volces.com/api/v3", ""),
+        ("自定义", "", ""),
+    )
+
+    def __init__(self, root, settings, on_saved=None):
+        self.settings = settings
+        self.on_saved = on_saved
+        self.win = tk.Toplevel(root)
+        capture.exclude_from_capture(self.win)
+        self.win.title("在线模型设置")
+        self.win.configure(bg=BG)
+        self.win.geometry("640x600")
+        self.win.transient(root)
+
+        tk.Label(self.win, text="在线模型（可选）", bg=BG, fg=FG,
+                 font=FONT_BOLD).pack(anchor="w", padx=20, pady=(18, 4))
+        tk.Label(self.win,
+                 text="只用于「滚动截屏识别」的后台识别：勾选启用后，每屏截图整张发给这家服务商认字，"
+                      "本地模型不再参与认字。Key 只保存在本机 userdata/settings.json，"
+                      "不经过任何中转服务器；免费额度以厂商控制台为准。",
+                 bg=BG, fg=SUB, font=FONT_SMALL, wraplength=590,
+                 justify="left").pack(anchor="w", padx=20)
+
+        preset_row = tk.Frame(self.win, bg=BG)
+        preset_row.pack(fill="x", padx=20, pady=(12, 0))
+        tk.Label(preset_row, text="快速填入", bg=BG, fg=FG, font=FONT,
+                 width=12, anchor="w").pack(side="left")
+        self.var_preset = tk.StringVar(value=self.PRESETS[0][0])
+        box = ttk.Combobox(preset_row, textvariable=self.var_preset, state="readonly",
+                           values=[item[0] for item in self.PRESETS], width=34)
+        box.pack(side="left")
+        box.bind("<<ComboboxSelected>>", lambda _e: self._apply_preset())
+
+        form = tk.Frame(self.win, bg=BG)
+        form.pack(fill="x", padx=20, pady=(10, 0))
+
+        def add_entry(label, var, show=None):
+            line = tk.Frame(form, bg=BG)
+            line.pack(fill="x", pady=4)
+            tk.Label(line, text=label, bg=BG, fg=FG, font=FONT,
+                     width=12, anchor="w").pack(side="left")
+            entry = ttk.Entry(line, textvariable=var, width=52, show=show)
+            entry.pack(side="left")
+            return entry
+
+        self.var_base = tk.StringVar(value=settings.get("cloud_base_url", ""))
+        self.var_model = tk.StringVar(value=settings.get("cloud_model", ""))
+        self.var_key = tk.StringVar(value=settings.get("cloud_api_key", ""))
+        add_entry("服务地址", self.var_base)
+        add_entry("模型名", self.var_model)
+        self.key_entry = add_entry("API Key", self.var_key, show="*")
+
+        self.var_show_key = tk.BooleanVar(value=False)
+        ttk.Checkbutton(form, text="显示 Key", variable=self.var_show_key,
+                        command=self._toggle_key).pack(anchor="w", padx=(96, 0))
+
+        self.var_enabled = tk.BooleanVar(value=bool(settings.get("cloud_enabled", False)))
+        ttk.Checkbutton(self.win, text="启用在线模型（用于「滚动截屏识别」的后台识别）",
+                        variable=self.var_enabled).pack(anchor="w", padx=20, pady=(12, 0))
+        tk.Label(self.win, text="前端实时识别 / 自动滚动识别仍然用本地模型，不受这里影响。",
+                 bg=BG, fg=SUB, font=FONT_SMALL).pack(anchor="w", padx=20, pady=(2, 0))
+
+        self.status = tk.Label(self.win, text="", bg=BG, fg=SUB, font=FONT_SMALL,
+                               wraplength=590, justify="left")
+        self.status.pack(anchor="w", padx=20, pady=(10, 0))
+
+        bar = tk.Frame(self.win, bg=BG)
+        bar.pack(fill="x", padx=20, pady=(14, 16))
+        ttk.Button(bar, text="测试连接", command=self._test).pack(side="left")
+        ttk.Button(bar, text="保存", style="Accent.TButton",
+                   command=self._save).pack(side="left", padx=8)
+        ttk.Button(bar, text="取消", command=self.win.destroy).pack(side="left")
+
+    # ---------- 交互 ----------
+    def _toggle_key(self):
+        self.key_entry.configure(show="" if self.var_show_key.get() else "*")
+
+    def _apply_preset(self):
+        for name, url, model in self.PRESETS:
+            if name == self.var_preset.get():
+                if url:
+                    self.var_base.set(url)
+                if model:
+                    self.var_model.set(model)
+                return
+
+    def _collect(self):
+        payload = dict(self.settings)
+        payload.update({
+            "cloud_enabled": bool(self.var_enabled.get()),
+            "cloud_base_url": self.var_base.get().strip(),
+            "cloud_model": self.var_model.get().strip(),
+            "cloud_api_key": self.var_key.get().strip(),
+        })
+        return payload
+
+    def _test(self):
+        payload = self._collect()
+        self.status.configure(text="正在测试…", fg=SUB)
+
+        def worker():
+            from .ocr_cloud import CloudOcr
+            ok, message = CloudOcr(payload).probe()
+            try:
+                self.win.after(0, lambda: self.status.configure(
+                    text=message, fg=ACCENT if ok else "#c0392b"))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save(self):
+        payload = self._collect()
+        if payload["cloud_enabled"] and not (
+                payload["cloud_base_url"] and payload["cloud_model"] and payload["cloud_api_key"]):
+            messagebox.showwarning("还没填完", "启用在线模型前，请先填好服务地址、模型名和 API Key。",
+                                   parent=self.win)
+            return
+        self.settings.update(payload)
+        config.save_settings(self.settings)
+        if self.on_saved:
+            self.on_saved()
         self.win.destroy()

@@ -5,7 +5,7 @@ import os
 import sys
 
 APP_NAME = "WarframeAtlas"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 
 def app_dir():
@@ -43,6 +43,7 @@ else:
     ASSET_DIR = os.path.join(app_dir(), "assets")
 CATALOG_PATH = os.path.join(ASSET_DIR, "catalog.json")
 USER_CATALOG_PATH = os.path.join(DATA_DIR, "catalog.json")
+CUSTOM_ITEMS_PATH = os.path.join(DATA_DIR, "custom_items.json")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
 TEMPLATE_DIR = os.path.join(DATA_DIR, "templates")
@@ -81,6 +82,12 @@ DEFAULT_SETTINGS = {
     "icon_auto_mark": True,
     "strong_rec_enabled": True,
     "strong_rec_deep": True,
+    # 在线模型（OpenAI 兼容视觉接口）：默认关闭，启用后所有文字识别都走在线模型
+    "cloud_enabled": False,
+    "cloud_base_url": "",
+    "cloud_model": "",
+    "cloud_api_key": "",
+    "cloud_timeout": 25,
     "remember_account": "默认账号",
     "update_feed": "https://registry.npmmirror.com/warframe-items/latest",
 }
@@ -92,8 +99,25 @@ def ensure_dirs():
 
 
 def active_catalog_path():
-    """优先使用用户目录下更新过的图鉴，其次使用随程序分发的版本。"""
+    """优先使用用户目录下更新过的图鉴，其次使用随程序分发的版本。
+
+    若用户目录里的图鉴比随程序分发的版本还旧（例如旧存档被恢复回来），
+    直接用随程序分发的新版，避免缺条目。
+    """
     if os.path.exists(USER_CATALOG_PATH):
+        try:
+            if (os.path.exists(CATALOG_PATH)
+                    and os.path.getmtime(USER_CATALOG_PATH) < os.path.getmtime(CATALOG_PATH)):
+                # 用户目录里的图鉴是旧版：直接用随程序分发的最新版覆盖掉，
+                # 保证磁盘上只留一份最新最全的图鉴，不再出现旧版残留。
+                import shutil
+                try:
+                    shutil.copyfile(CATALOG_PATH, USER_CATALOG_PATH)
+                except OSError:
+                    pass
+                return USER_CATALOG_PATH if os.path.exists(USER_CATALOG_PATH) else CATALOG_PATH
+        except OSError:
+            pass
         return USER_CATALOG_PATH
     return CATALOG_PATH
 

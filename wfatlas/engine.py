@@ -71,6 +71,9 @@ class RecognitionEngine(threading.Thread):
         self.awaiting_conflict = False
         # 自动巡检：识别完一屏才滚动一屏，绝不先滚动再识别
         self.auto_scroll = threading.Event()
+        # 用户点击停止时：先禁止后续滚动，等当前这屏识别真正结束再停，避免中途卡死
+        self._auto_stop_requested = threading.Event()
+        self.busy = threading.Event()
         self._scroll_method = None
         self._scroll_switched = False
         self._scroll_stuck = 0
@@ -150,6 +153,7 @@ class RecognitionEngine(threading.Thread):
     # ---- 自动巡检（识别完一屏 → 再滚一屏） ----
     def start_auto_scroll(self, method=None):
         """开启自动滚动：每轮先识别当前屏，识别结果入清单后才向下滚动一屏。"""
+        self._auto_stop_requested.clear()
         self._scroll_method = method or self.settings.get("scroll_method", "wheel")
         self._scroll_switched = False
         self._scroll_stuck = 0
@@ -171,6 +175,14 @@ class RecognitionEngine(threading.Thread):
     def stop_auto_scroll(self, note=""):
         if note:
             self._scroll_note = note
+        self.auto_scroll.clear()
+        self._auto_stop_requested.clear()
+        self._conflict_ack.set()
+        self.awaiting_conflict = False
+
+    def request_auto_stop(self):
+        """用户点击停止：立刻禁止后续滚动，当前屏识别结束后由 run() 真正停住。"""
+        self._auto_stop_requested.set()
         self.auto_scroll.clear()
         self._conflict_ack.set()
         self.awaiting_conflict = False
@@ -229,6 +241,9 @@ class RecognitionEngine(threading.Thread):
         # 否则第一屏识别较慢时会让人感觉还没识别完就滚走了
         if not self._display_ack.wait(4.0):
             logutil.log("自动滚动：等待界面显示本屏结果超时，已继续")
+        if (not self.auto_scroll.is_set() or self._auto_stop_requested.is_set()
+                or self._stop.is_set()):
+            return
         # 有待用户确认的结果（同格多物品冲突 / 不确定的模糊匹配）：暂停滚动与识别
         conflicts = getattr(result, "conflicts", None)
         uncertain = getattr(result, "uncertain", None)
@@ -288,6 +303,10 @@ class RecognitionEngine(threading.Thread):
             # 第一屏多留一点时间，确认用户能看清第一屏已经识别完成
             pause = max(pause, 1.2)
         time.sleep(pause)
+        # 等待滚动前再确认一次：用户已点停止就绝不再滚动
+        if (not self.auto_scroll.is_set() or self._auto_stop_requested.is_set()
+                or self._stop.is_set()):
+            return
         # 每次最多滚 2 格：一格约半行，两格约一行，保证上下屏有大量重叠，不会跳过整行
         raw_notches = int(self.settings.get("scroll_notches", -2) or -2)
         notches = -min(2, max(1, abs(raw_notches)))
@@ -308,48 +327,66 @@ class RecognitionEngine(threading.Thread):
             if not self.enabled.is_set():
                 time.sleep(0.1)
                 continue
+            self.busy.set()
             try:
-                result = self.scan_once()
-            except Exception as exc:  # pragma: no cover
-                logutil.log_exception("扫描异常", exc)
-                result = ScanResult()
-                result.message = f"识别异常：{exc}"
-            self.last_result = result
-            if getattr(result, "conflicts", None) or getattr(result, "uncertain", None):
-                # 新一轮待确认（冲突或不确定结果）：先清掉旧确认，等用户选完再放行
-                self._conflict_ack.clear()
-            result.auto_scroll_enabled = self.auto_scroll.is_set()
-            result.scroll_note = self._scroll_note
-            self._display_ack.clear()
-            if (result.signature is not None and not self.auto_scroll.is_set()
-                    and not result.cached):
-                self._last_scan_sig = result.signature
-                self._last_scan_at = time.time()
-                self._last_scan_mode = self.settings.get("scan_mode", "mastery")
-                self._last_scan_payload = {
-                    "matches": result.matches,
-                    "labels": result.labels,
-                    "groups": result.groups,
-                    "ocr_lines": result.ocr_lines,
-                    "ok": result.ok,
-                    "message": result.message,
-                }
-            try:
-                self.results.put_nowait(result)
-            except queue.Full:
                 try:
-                    self.results.get_nowait()
-                    self.results.put_nowait(result)
-                except queue.Empty:
-                    pass
-            # 本屏识别结果已经交给界面之后，才允许滚动到下一屏
-            if self.auto_scroll.is_set():
-                try:
-                    self._after_scan_scroll(result)
+                    result = self.scan_once()
                 except Exception as exc:  # pragma: no cover
-                    logutil.log_exception("自动滚动异常", exc)
+                    logutil.log_exception("扫描异常", exc)
+                    result = ScanResult()
+                    result.message = f"识别异常：{exc}"
+                self.last_result = result
+                stop_requested = self._auto_stop_requested.is_set()
+                if ((getattr(result, "conflicts", None) or getattr(result, "uncertain", None))
+                        and not stop_requested):
+                    # 新一轮待确认（冲突或不确定结果）：先清掉旧确认，等用户选完再放行
+                    self._conflict_ack.clear()
+                if stop_requested:
+                    # 用户已点停止：这一屏不再弹任何确认窗，冲突/不确定结果直接丢弃，
+                    # 已识别出的正常结果照常进清单，随后真正停止且不再滚动
+                    result.conflicts = []
+                    result.uncertain = []
+                result.auto_scroll_enabled = self.auto_scroll.is_set()
+                result.scroll_note = self._scroll_note
+                self._display_ack.clear()
+                if (result.signature is not None and not self.auto_scroll.is_set()
+                        and not result.cached):
+                    self._last_scan_sig = result.signature
+                    self._last_scan_at = time.time()
+                    self._last_scan_mode = self.settings.get("scan_mode", "mastery")
+                    self._last_scan_payload = {
+                        "matches": result.matches,
+                        "labels": result.labels,
+                        "groups": result.groups,
+                        "ocr_lines": result.ocr_lines,
+                        "ok": result.ok,
+                        "message": result.message,
+                    }
+                try:
+                    self.results.put_nowait(result)
+                except queue.Full:
+                    try:
+                        self.results.get_nowait()
+                        self.results.put_nowait(result)
+                    except queue.Empty:
+                        pass
+                # 本屏识别结果已经交给界面之后，才允许滚动到下一屏
+                if self.auto_scroll.is_set() and not self._auto_stop_requested.is_set():
+                    try:
+                        self._after_scan_scroll(result)
+                    except Exception as exc:  # pragma: no cover
+                        logutil.log_exception("自动滚动异常", exc)
+                        self.auto_scroll.clear()
+                        self._scroll_note = f"自动滚动异常：{exc}"
+                if self._auto_stop_requested.is_set():
+                    # 当前屏识别真正结束：此时才停，且不会再滚动
+                    self._auto_stop_requested.clear()
                     self.auto_scroll.clear()
-                    self._scroll_note = f"自动滚动异常：{exc}"
+                    self.enabled.clear()
+                    self._scroll_note = "自动滚动已停止"
+                    logutil.log("自动滚动：当前屏识别结束，已停止且未再滚动")
+            finally:
+                self.busy.clear()
             interval = max(0.3, float(self.settings.get("scan_interval_ms", 1200)) / 1000.0)
             end = time.time() + interval
             while time.time() < end and not self._stop.is_set():
@@ -439,13 +476,12 @@ class RecognitionEngine(threading.Thread):
         result.labels = labels
         return result
 
-    def _scan_mastery(self, result, image, t0, t1, deep=False, background=False, progress=None):
+    def _scan_mastery(self, result, image, t0, t1, background=False, progress=None):
         """配备界面：实时在物品右上角标注 已精通 / 未精通。
 
         只标注，不写本地状态；写入走“精通采集”页的确认流程。
         判定来源：卡片下方的“最高等级 / 无等级”文字 + 精通图标模板。
-        deep=True 时整屏文字（含数量标签）全部直接用 PP-OCRv5 server 模型（后台逐屏识别用）。
-        deep=False 是实时识别 / 自动滚动识别：普通模型为主 + PP-OCRv5 server 只做少量暗卡精修。
+        配了在线模型时所有文字都由在线模型识别，本地只做文字定位。
         """
         from .mastery_scan import (drop_overlay_labels, parse, parse_inventory,
                                    sort_screen_rows, split_card_grid, split_uncertain)
@@ -457,19 +493,19 @@ class RecognitionEngine(threading.Thread):
             ratio = list(ratio or [0.03, 0.19, 0.99, 0.92])
             ratio[1] = min(float(ratio[1]), 0.19)  # 覆盖仓库第一行部件的数量标签
         scan_image, offset = self._crop_for_scan(image, ratio)
-        scale = float(self.settings.get("inventory_ocr_scale", 0.75)) if inventory_mode else None
-        include_quantities = True if not deep else inventory_mode
+        include_quantities = True
+        # 后台逐屏识别（滚动截屏）整屏交给在线模型；前端实时识别始终用本地模型
+        use_cloud = bool(background) and self.ocr.cloud_ready()
+        scale = None if use_cloud else (
+            float(self.settings.get("inventory_ocr_scale", 0.75)) if inventory_mode else None)
         lines = self.ocr.recognize(scan_image, include_quantities=include_quantities,
-                                   scale=scale, deep=deep, progress=progress)
+                                   scale=scale, progress=progress, cloud=use_cloud)
         # 兜底：把误截进来的“已精通 / 已获得 / 未获得”等标注文字丢掉
         lines = drop_overlay_labels(lines)
         t2 = time.perf_counter()
         result.ocr_ms = (t2 - t1) * 1000
         result.ocr_lines = len(lines)
-        if deep:
-            result.engine_name = "后台识别（PP-OCRv5 server 整屏识别）"
-        else:
-            result.engine_name = self.ocr.engine_used
+        result.engine_name = "在线模型（整屏识别）" if use_cloud else self.ocr.engine_used
 
         ox, oy = offset
         for line in lines:
@@ -482,16 +518,17 @@ class RecognitionEngine(threading.Thread):
         # 实时 / 自动滚动识别：普通模型为主，每屏最多用 PP-OCRv5 server 精修 1 行，
         # 避免 server 单行较慢导致一屏识别太久、自动滚动看起来卡住不滚。
         deep_budget = 0
-        if not deep:
+        if not use_cloud:
             try:
-                if (self.ocr.strong.deep_available()
-                        and not getattr(self.ocr, "uses_deep_primary", lambda: False)()):
-                    deep_budget = 1
+                if self.ocr.strong.deep_available():
+                    # 后台逐屏识别可以多给几次 server 精修名额（只在失败/暗卡片格上消耗），
+                    # 正常识别不到的卡片宁可用 server 再读也不放过
+                    deep_budget = 3 if background else 1
             except Exception:
                 deep_budget = 0
         # 暗卡强化：对名称条发暗的卡片单独放大做单行强识别，宁可慢一点也要认准暗卡
-        # 后台整屏识别已经是 PP-OCRv5 server，不再重复做暗卡强化
-        if use_augment and lines and not deep:
+        # 在线模型已经整屏认过字，不需要再做暗卡强化
+        if use_augment and lines and not use_cloud:
             try:
                 from . import card_state
                 from .mastery_scan import (card_blocks, is_card_name_line,
@@ -557,9 +594,9 @@ class RecognitionEngine(threading.Thread):
             except Exception as exc:
                 logutil.log_exception("暗卡增强失败", exc)
 
-        # 长名称/断行/小字兜底：未用 server 整屏识别时，对拼接后仍匹配不上的卡片格用快模型放大重读；
-        # 如果暗卡阶段还没用完本次的 server 精修名额，这里继续用于失败卡片。
-        if not deep:
+        # 长名称/断行/小字兜底：对拼接后仍匹配不上的卡片格放大重读。
+        # 后台整屏已交给在线模型，不再重复请求。
+        if not use_cloud:
             try:
                 from .mastery_scan import _is_equip, _is_inventory_item, strong_scan_unmatched_cells
                 accept_strong = _is_inventory_item if inventory_mode else _is_equip
@@ -602,8 +639,8 @@ class RecognitionEngine(threading.Thread):
         # 不确定的结果（模糊匹配/低置信度）不擅自写入，交给界面弹窗让用户确认
         rows, uncertain = split_uncertain(rows)
         result.uncertain = uncertain
-        if self.auto_scroll.is_set():
-            # 自动滚动识别中绝不弹窗阻断滚动（弹窗可能被全屏游戏挡住，导致只滚一屏就停住）：
+        if self.auto_scroll.is_set() or self._auto_stop_requested.is_set():
+            # 自动滚动识别中 / 用户请求停止时绝不弹窗阻断：
             # 同格多结果按默认候选（设计图优先 / 高分）继续，不确定结果本次跳过不写入。
             if conflicts:
                 defaults = [c.get("default") for c in conflicts if c.get("default") is not None]
@@ -612,8 +649,20 @@ class RecognitionEngine(threading.Thread):
                 logutil.log(f"自动滚动：同格多结果 {len(conflicts)} 处按默认候选继续，不中断滚动")
                 result.conflicts = []
             if uncertain:
-                logutil.log(f"自动滚动：跳过 {len(uncertain)} 条不确定识别结果，不写入，继续滚动")
+                samples = []
+                for row in uncertain[:8]:
+                    raw = (row.get("text") or "").strip()
+                    guess = ((row.get("item") or {}).get("zh") or "").strip()
+                    samples.append(f"{raw}→{guess}" if raw and guess else (raw or guess))
+                logutil.log(f"自动滚动：跳过 {len(uncertain)} 条不确定识别结果，不写入，继续滚动："
+                            + " | ".join(samples))
                 result.uncertain = []
+        if image is not None and (result.conflicts or result.uncertain):
+            try:
+                from .mastery_scan import attach_dialog_crops
+                attach_dialog_crops(result.conflicts, result.uncertain, image)
+            except Exception:
+                pass
         result.matches = rows
 
         # 按卡片所在行分组，供界面一行一行核对

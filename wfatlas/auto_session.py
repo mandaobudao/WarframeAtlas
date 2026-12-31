@@ -4,8 +4,8 @@
 1. 自动向下滚动并逐屏截图：滚动前、每次滚动后都截下来，直到滚不动为止。
    - 仓库模式：滚动后的画面与上一屏几乎一致（像素指纹相似）即判定到底；
    - 精通模式：背景会持续变化，所以改用卡片名称文字行（每行卡片名）是否不变来判定到底。
-2. 停止滚动后，把截好的多张截图交给后台线程逐屏识别：整屏文字（含数量标签）
-   全部直接使用 PP-OCRv5 server 模型识别（deep=True）。
+2. 停止滚动后，把截好的多张截图交给后台线程逐屏识别：每屏整张发给在线模型认字
+   （本地模型只做文字定位）。没配置在线模型时本功能不可用。
 3. 识别结果逐屏填进 F8 核对窗清单，由用户查看并确认后才写入本地图鉴。
 """
 
@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 
-from . import auto_scroll, capture, logutil
+from . import auto_scroll, capture, config, logutil
 from .engine import RecognitionEngine, ScanResult
 
 # 最多截取的屏幕数（防止界面异常时无限滚动/无限识别）
@@ -42,7 +42,9 @@ class AutoScrollSession:
         self.frames = []          # [{"index": 1, "path": "..."}]
         self.hwnd = None
         self.region = None
-        self.phase = "idle"       # idle / capturing / recognizing / done / aborted
+        self.phase = "idle"       # idle / capturing / recognizing / manual / done / aborted
+        self.manual = False       # 没有在线模型：只截屏，交给用户手动发给千问
+        self.manual_dir = ""
         self.stop_scroll = threading.Event()
         self.stop_recognize = threading.Event()
         self.aborted = threading.Event()
@@ -89,6 +91,9 @@ class AutoScrollSession:
             self._recognize_phase()
             if self.aborted.is_set():
                 return
+            if self.manual:
+                self._post(self._handoff_manual)
+                return
             self._post(self._finalize)
         except Exception as exc:
             logutil.log_exception("自动滚动会话异常", exc)
@@ -109,6 +114,35 @@ class AutoScrollSession:
         self.region, self.hwnd = region, hwnd
         logutil.log(f"自动滚动截屏开始：mode={self.mode} hwnd={hwnd} method={self.method} "
                     f"notches={self.notches}")
+
+        # 点击开始后先等 2 秒再截屏/滚动：留时间给玩家点击游戏窗口把它切到前台
+        self._ui_capture("2 秒后开始截屏，请点击游戏窗口把它前置…")
+        deadline = time.monotonic() + 2.0
+        last_shown = 2
+        while True:
+            if self.aborted.is_set() or self.stop_scroll.is_set():
+                return
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                break
+            sec = max(1, int(remain + 0.999))
+            if sec != last_shown:
+                last_shown = sec
+                self._ui_capture(f"{sec} 秒后开始截屏，请点击游戏窗口把它前置…")
+            time.sleep(min(0.1, max(0.01, remain)))
+
+        # 仓库模式先把列表滚回顶部，避免上次停在中间漏掉上半部分；
+        # 精通模式（个人档案 → 配备）不做这一步，否则会在该界面疯狂向上滚轮。
+        if self.mode == "inventory":
+            self._ui_capture("正在把仓库列表滚回顶部…")
+            try:
+                for _ in range(14):
+                    if self.aborted.is_set() or self.stop_scroll.is_set():
+                        return
+                    auto_scroll.wheel_cursor(hwnd, 2, 0.05)
+            except Exception as exc:
+                logutil.log_exception("滚回顶部失败，忽略并继续", exc)
+            time.sleep(self.settle)
 
         image = capture.grab(region)
         prev_repr = self._screen_repr(image)
@@ -268,14 +302,54 @@ class AutoScrollSession:
         return ratio >= SAME_TEXT_RATIO and abs(len(sa) - len(sb)) <= max(2, len(sa) // 5)
 
     # ---------- 第 2 步：后台深识别 ----------
+    def _prepare_manual(self):
+        """没有在线模型：把截图另存到固定目录，交给用户手动发给千问等网页 / 桌面端。"""
+        self.phase = "manual"
+        self.manual = True
+        dest = os.path.join(config.DATA_DIR, "manual_capture")
+        try:
+            shutil.rmtree(dest, ignore_errors=True)
+            os.makedirs(dest, exist_ok=True)
+            for frame in self.frames:
+                shutil.copy2(frame["path"], os.path.join(dest, os.path.basename(frame["path"])))
+            self.manual_dir = dest
+        except Exception as exc:
+            logutil.log_exception("保存手动识别截图失败", exc)
+            self.manual_dir = self.tmp_dir or ""
+        self._ui_progress(28, f"未配置在线模型：已保存 {len(self.frames)} 张截图，"
+                              f"请在弹窗里复制提示词并手动发给千问（{self.manual_dir}）")
+        logutil.log(f"后台识别改为手动模式：{len(self.frames)} 屏 -> {self.manual_dir}")
+
+    def _handoff_manual(self):
+        """主线程：收拾界面状态，弹出「手动导入」窗口。"""
+        panel = self.panel
+        panel.capture_running = False
+        panel.session = None
+        try:
+            panel._set_capture_hide(False)
+        except Exception:
+            pass
+        self._set_button("▶ 滚动截屏识别")
+        try:
+            self.app.overlay.hide()
+        except Exception:
+            pass
+        try:
+            panel.open_manual_import(self.manual_dir, len(self.frames), self.mode)
+        except Exception as exc:
+            logutil.log_exception("打开手动导入窗口失败", exc)
+
     def _recognize_phase(self):
+        if not self.engine.ocr.cloud_ready():
+            self._prepare_manual()
+            return
         self.phase = "recognizing"
         total = len(self.frames)
         self.engine.screen_mode = self.mode
         conflict_keys, uncertain_keys = set(), set()
-        self._ui_progress(28, f"后台识别中（整屏 PP-OCRv5 server 模型）：0/{total} 屏，请稍候…",
+        self._ui_progress(28, f"后台识别中（整屏交给在线模型）：0/{total} 屏，请稍候…",
                           "停止后台识别")
-        logutil.log(f"后台识别开始：{total} 屏，mode={self.mode}（整屏全部使用 PP-OCRv5 server 模型）")
+        logutil.log(f"后台识别开始：{total} 屏，mode={self.mode}（每屏整张发给在线模型）")
 
         for index, frame in enumerate(list(self.frames), start=1):
             if self.aborted.is_set() or self.stop_recognize.is_set():
@@ -293,13 +367,14 @@ class AutoScrollSession:
                 def on_progress(fraction, idx=index, base=base_percent, span=span_percent):
                     frac = max(0.0, min(1.0, float(fraction or 0.0)))
                     percent = int(base + span * (idx - 1 + frac))
-                    text = (f"后台识别中（PP-OCRv5 server）：第 {idx}/{total} 屏"
+                    text = (f"后台识别中（在线模型）：第 {idx}/{total} 屏"
                             f"（{int(frac * 100)}%）…")
                     self._ui_progress(percent, text)
 
                 self._ui_progress(int(base_percent + span_percent * (index - 1)),
-                                  f"后台识别中（PP-OCRv5 server）：正在识别第 {index}/{total} 屏…")
-                self.engine._scan_mastery(result, image, t0, t1, deep=True, background=True,
+                                  f"后台识别中（在线模型）：正在识别第 {index}/{total} 屏…")
+                # 后台逐屏识别：整屏交给在线模型（本地只做文字定位）；没配在线模型时无法使用本功能
+                self.engine._scan_mastery(result, image, t0, t1, background=True,
                                           progress=on_progress)
             except Exception as exc:
                 logutil.log_exception(f"后台识别第 {index} 屏失败", exc)
@@ -429,6 +504,10 @@ class AutoScrollSession:
         self.phase = "done"
         panel.capture_running = False
         panel.session = None
+        try:
+            panel._set_capture_hide(False)
+        except Exception:
+            pass
         self._set_button("▶ 滚动截屏识别")
         try:
             self.app.overlay.hide()
@@ -454,6 +533,10 @@ class AutoScrollSession:
         self.phase = "done"
         panel.capture_running = False
         panel.session = None
+        try:
+            panel._set_capture_hide(False)
+        except Exception:
+            pass
         # 没有完成一轮有效截屏/识别，不做仓库快照覆盖
         panel.full_scan = False
         self._set_button("▶ 滚动截屏识别")

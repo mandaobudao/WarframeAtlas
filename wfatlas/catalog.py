@@ -100,7 +100,40 @@ PRIME_ZH_FIXES = {
     "/Lotus/Types/Recipes/Weapons/PrimeNikanaBlueprint": "圣装侍刃 设计图",
     "/Lotus/Types/Recipes/Weapons/ConvertKatanaBlueprint": "龙之侍刃 设计图",
     "/Lotus/Types/Recipes/Kubrow/Collars/PrimeKubrowCollarABlueprint": "圣装喀婆萨库狛项圈 设计图",
+    # 曲翼（鞘翅 / 刺影 / 圣使）的蓝图名在公开数据里是英文，改成国服中文
+    "/Lotus/Types/Recipes/ArchwingRecipes/DemolitionArchwing/DemolitionArchwingBlueprint": "鞘翅 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/DemolitionArchwing/DemolitionArchwingChassisBlueprint": "鞘翅外甲 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/DemolitionArchwing/DemolitionArchwingSystemsBlueprint": "鞘翅系统 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/DemolitionArchwing/DemolitionArchwingWingsBlueprint": "鞘翅机翼 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StealthArchwing/StealthArchwingBlueprint": "刺影 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StealthArchwing/StealthArchwingChassisBlueprint": "刺影外甲 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StealthArchwing/StealthArchwingSystemsBlueprint": "刺影系统 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/StealthArchwing/StealthArchwingWingsBlueprint": "刺影机翼 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/SupportArchwing/SupportArchwingBlueprint": "圣使 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/SupportArchwing/SupportArchwingChassisBlueprint": "圣使外甲 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/SupportArchwing/SupportArchwingSystemsBlueprint": "圣使系统 设计图",
+    "/Lotus/Types/Recipes/ArchwingRecipes/SupportArchwing/SupportArchwingWingsBlueprint": "圣使机翼 设计图",
 }
+
+# 公开数据缺少曲翼本体条目（只有部件 / 设计图），按国服名称补齐，供精通配备页识别与图鉴统计
+ARCHWING_BODIES = {
+    "/Lotus/Powersuits/Archwing/StandardJetPack/StandardJetPack": ("陨蜓", "Odonata"),
+    "/Lotus/Powersuits/Archwing/PrimeJetPack/PrimeJetPack": ("圣装陨蜓", "Odonata Prime"),
+    "/Lotus/Powersuits/Archwing/DemolitionJetPack/DemolitionJetPack": ("鞘翅", "Elytron"),
+    "/Lotus/Powersuits/Archwing/StealthJetPack/StealthJetPack": ("刺影", "Itzal"),
+    "/Lotus/Powersuits/Archwing/SupportJetPack/SupportJetPack": ("圣使", "Amesha"),
+}
+
+# 公开数据未收录、但国服已可获取的条目（按国服名称补齐，随程序内置，不依赖用户本地文件）
+EXTRA_ITEMS = [
+    {"id": "extra:halvu", "uid": "", "zh": "哈尔武", "en": "", "cat": "主武器",
+     "sub": "Shotgun", "mr": 0, "drops": [],
+     "how": ["公开图鉴数据暂未收录该武器，具体获取方式请以游戏内资料库为准。"]},
+    {"id": "extra:brysko", "uid": "", "zh": "Brysko", "en": "Brysko", "cat": "战甲",
+     "desc": "更新 45.0（Tau）新增战甲，由 Albrecht Entrati 在熔城反复重铸。国服译名与技能详情以游戏内资料库为准。",
+     "how": "完成 Tau 系列任务后可获得 Brysko 蓝图；也可通过熔城的任务与赏金获得。",
+     "region": "熔城", "mr": 0, "drops": []},
+]
 
 VORUNA_PRIME_ID = "/Lotus/Powersuits/Werewolf/VorunaPrime"
 VORUNA_PART_LINKS = {
@@ -113,10 +146,19 @@ VORUNA_PART_LINKS = {
 }
 
 
+# 国服译名修正：安魂 Eterna 遗物在游戏内中文名为「安魂永恒遗物」（Requiem Eterna）
+RELIC_ZH_FIXES = {
+    "/Lotus/Types/Game/Projections/T5VoidProjectionImmortalOmniA": "安魂永恒遗物",
+}
+
 def apply_catalog_fixes(items):
     """修正公开数据里未本地化的圣装部件名，补齐缺失的圣装赤影狼母本体与 linkKey。"""
     by_id = {it.get("id"): it for it in items if it.get("id")}
     for item_id, zh in PRIME_ZH_FIXES.items():
+        it = by_id.get(item_id)
+        if it:
+            it["zh"] = zh
+    for item_id, zh in RELIC_ZH_FIXES.items():
         it = by_id.get(item_id)
         if it:
             it["zh"] = zh
@@ -139,6 +181,24 @@ def apply_catalog_fixes(items):
             "drops": [],
             "how": [],
         })
+    for arch_id, (zh, en) in ARCHWING_BODIES.items():
+        if arch_id not in by_id:
+            items.append({
+                "id": arch_id,
+                "uid": arch_id,
+                "zh": zh,
+                "en": en,
+                "cat": "曲翼",
+                "sub": "Archwing",
+                "mr": 0,
+                "drops": [],
+                "how": ["集齐对应的外甲、系统、机翼后在铸造厂制作设计图获得。"],
+            })
+    known_zh = {it.get("zh") for it in items}
+    for extra in EXTRA_ITEMS:
+        if extra.get("id") in by_id or extra.get("zh") in known_zh:
+            continue
+        items.append(dict(extra))
     return items
 
 
@@ -231,7 +291,7 @@ class Catalog:
 
     def _load_custom_items(self):
         """加载用户截图中识别到、但公开数据未收录的国服特有物品。"""
-        path = os.path.join(os.path.dirname(self.path), "custom_items.json")
+        path = config.CUSTOM_ITEMS_PATH
         try:
             with open(path, "r", encoding="utf-8") as f:
                 names = json.load(f)
@@ -239,30 +299,37 @@ class Catalog:
             return
         if not names:
             return
+        existing = set()
+        for it in self.items:
+            for field in ("zh", "en"):
+                key = normalize(it.get(field))
+                if key:
+                    existing.add(key)
         for raw in names or []:
             if isinstance(raw, str):
-                name, desc, how = raw.strip(), "", ""
+                name, desc, how, info = raw.strip(), "", "", {}
             elif isinstance(raw, dict):
                 name = str(raw.get("name") or "").strip()
                 desc = str(raw.get("desc") or "")
                 how = str(raw.get("how") or "")
+                info = raw
             else:
                 continue
             item_id = "custom:" + name
-            if not name or item_id in self.by_id:
+            if not name or item_id in self.by_id or normalize(name) in existing:
                 continue
             entry = {
                 "id": item_id,
                 "uid": "",
                 "zh": name,
                 "en": name,
-                "cat": str(raw.get("cat") or "未收录"),
+                "cat": str(info.get("cat") or "未收录"),
                 "masterable": False,
                 "desc": desc,
                 "drops": [],
                 "how": [how] if how else ["国服公开数据未收录，可点击详情里的“编辑介绍与获取方式”补充。"],
                 "img": "",
-                "region": str(raw.get("region") or ""),
+                "region": str(info.get("region") or ""),
             }
             self.items.append(entry)
             self.by_id[item_id] = entry

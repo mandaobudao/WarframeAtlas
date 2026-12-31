@@ -136,6 +136,10 @@ def weapon_category(uid, type_name=""):
 def _category(uid, item, types):
     if "/Recipes/" in uid:
         return "部件"
+    # 遗物统一按投影路径归类：部分新遗物在公开数据里 category 缺失/为 Misc，
+    # 但 uid 仍在 /Lotus/Types/Game/Projections/ 下，不能落到“杂项”。
+    if "/Projections/" in uid or "VoidProjection" in uid:
+        return "遗物"
     # Zaw 刀头/握柄、组合枪零件虽然路径在 Weapons 下，国服界面里是独立部件
     if any(k in uid for k in KIT_PART_KEYS):
         return "部件"
@@ -212,6 +216,20 @@ WEAPON_NAME_SKIP = ("任意武器", "测试", "通用耗材", "舰体修复物")
 # 组装武器（Kitgun / Zaw）的零件，国服界面里是独立卡片，归入部件
 KIT_PART_KEYS = ("/Barrel/", "/Chamber/", "/Grip/", "/Blade/", "/Handle/",
                  "/Link/", "/Magazine/", "/Scope/", "/Strike/", "/Loader/", "/Tip/")
+
+# 公开数据未收录 / 漏收录的近期遗物（2025-2026 Prime 版本），按国服统一格式补齐，
+# 避免这些遗物在图鉴里搜不到、识屏时被略过。
+SUPPLEMENT_RELICS = [
+    ("古纪", "A13"), ("古纪", "A14"), ("古纪", "C15"), ("古纪", "G15"), ("古纪", "L8"),
+    ("古纪", "P10"), ("古纪", "R6"), ("古纪", "S19"), ("古纪", "V12"),
+    ("前纪", "C11"), ("前纪", "D9"), ("前纪", "D10"), ("前纪", "K9"), ("前纪", "S16"),
+    ("前纪", "V17"), ("前纪", "V18"), ("前纪", "V21"),
+    ("中纪", "A17"), ("中纪", "C10"), ("中纪", "C11"), ("中纪", "C12"), ("中纪", "K10"),
+    ("中纪", "R6"), ("中纪", "V13"), ("中纪", "Y2"),
+    ("后纪", "A24"), ("后纪", "A25"), ("后纪", "C12"), ("后纪", "C13"), ("后纪", "C14"),
+    ("后纪", "K13"), ("后纪", "K14"), ("后纪", "S21"),
+]
+_RELIC_PREFIX_TAG = {"古纪": "T1", "前纪": "T2", "中纪": "T3", "后纪": "T4", "安魂": "T5"}
 
 
 def missing_weapon_category(uid):
@@ -414,6 +432,34 @@ def build(data_path, zh_path, out):
         entries.append(entry)
         existing_ids.add(uid)
         existing_names.add(name)
+
+    # 补齐公开数据漏掉的近期遗物（按国服统一名称规则）
+    existing_relic_names = {e["zh"] for e in entries if e.get("cat") == "遗物"}
+    for prefix, code in SUPPLEMENT_RELICS:
+        name = f"{prefix} {code} 遗物"
+        if name in existing_relic_names:
+            continue
+        uid = (f"/Lotus/Types/Game/Projections/"
+               f"Supplement{_RELIC_PREFIX_TAG.get(prefix, 'T9')}{code}Relic")
+        entry = _entry(uid, name, "遗物", {"category": "Relics", "tradable": True}, [])
+        entries.append(entry)
+        existing_relic_names.add(name)
+
+    # 合并其余补充条目（遗漏遗物、赋能、新装备及其部件），避免重建图鉴时再次丢失
+    try:
+        from .catalog_supplement import SUPPLEMENT_ITEMS
+        existing_ids = {e.get("id") for e in entries}
+        existing_names = {e.get("zh") for e in entries}
+        for extra in SUPPLEMENT_ITEMS:
+            eid = extra.get("id")
+            ename = extra.get("zh")
+            if not eid or eid in existing_ids or ename in existing_names:
+                continue
+            entries.append(dict(extra))
+            existing_ids.add(eid)
+            existing_names.add(ename)
+    except Exception:
+        pass
 
     payload = {
         "schema": 2,

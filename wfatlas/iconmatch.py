@@ -33,16 +33,17 @@ class IconTemplates:
         self.reload()
 
     def _seed_defaults(self):
-        """首次运行把程序内置的精通图标模板复制到用户目录。"""
-        if glob.glob(os.path.join(config.TEMPLATE_DIR, TEMPLATE_PREFIX + "*.png")):
-            return
+        """把程序内置的精通图标模板补齐到用户目录：缺哪张补哪张，不覆盖用户已有模板。"""
         src = os.path.join(config.ASSET_DIR, "templates")
         if not os.path.isdir(src):
             return
         import shutil
         for path in glob.glob(os.path.join(src, TEMPLATE_PREFIX + "*.png")):
+            dest = os.path.join(config.TEMPLATE_DIR, os.path.basename(path))
+            if os.path.exists(dest):
+                continue
             try:
-                shutil.copy2(path, os.path.join(config.TEMPLATE_DIR, os.path.basename(path)))
+                shutil.copy2(path, dest)
             except OSError:
                 pass
 

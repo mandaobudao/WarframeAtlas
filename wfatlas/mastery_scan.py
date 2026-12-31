@@ -16,14 +16,14 @@ from .matcher import merge_name_lines, _suffix_only
 MASTERED_WORDS = ("最高等级", "最等级", "高等级")
 UNRANKED_WORDS = ("无等级", "无等級")
 
-# 允许被截图识别的分类：战甲 / 武器 / 守护 / 守护武器 / 曲翼枪械 / 曲翼近战 / 核桃(遗物) / 部件 / 赋能
+# 允许被截图识别的分类：战甲 / 武器 / 守护 / 守护武器 / 曲翼及曲翼武器 / 核桃(遗物) / 部件 / 赋能
 # 其余分类（MOD、资源、道具、同伴等）只在图鉴里展示获取方式，不参与识别。
 SCAN_CATS = {"战甲", "主武器", "副武器", "近战武器", "武器", "守护", "守护武器",
-             "曲翼枪械", "曲翼近战", "遗物", "部件", "赋能"}
+             "曲翼", "曲翼枪械", "曲翼近战", "遗物", "部件", "赋能"}
 RECORD_CATS = SCAN_CATS
 # 有等级概念、可以“精通”的分类
 MASTERABLE_CATS = {"战甲", "主武器", "副武器", "近战武器", "武器", "守护",
-                   "守护武器", "曲翼枪械", "曲翼近战"}
+                   "守护武器", "曲翼", "曲翼枪械", "曲翼近战"}
 # 配备页里可能出现、且有名称卡片和等级的条目
 EQUIP_CATS = MASTERABLE_CATS
 LEVEL_MAX = 40
@@ -111,14 +111,14 @@ def parse(lines, matcher):
             continue
         m = _equip_match(matcher, text, box)
         if m and m.item.get("cat") in RECORD_CATS:
-            names.append(m)
+            names.append((m, bool(line.get("verify_conflict"))))
             continue
         value = _level(line)
         if value is not None:
             levels.append({"value": value, "box": box})
 
     results = []
-    for m in names:
+    for m, need_confirm in names:
         cat = m.item.get("cat")
         word = _nearest(m.box, rank_words)
         level = _nearest(m.box, levels)
@@ -144,8 +144,9 @@ def parse(lines, matcher):
             "status": status,
             "box": m.box,
             "via": via,
-            "match_method": getattr(m, "method", ""),
-            "match_score": getattr(m, "score", 0.0),
+            "match_method": "模糊" if need_confirm else getattr(m, "method", ""),
+            "match_score": min(float(getattr(m, "score", 0.0) or 0.0), 0.85) if need_confirm
+            else getattr(m, "score", 0.0),
         })
     return results
 
@@ -153,6 +154,8 @@ def parse(lines, matcher):
 UI_NOISE_WORDS = ("识别屏幕", "停止滚动", "确认并写入", "库模式", "模式：", "模式:",
                   "选择你仓库", "识别中", "已暂停", "上一页", "下一页", "自动滚动",
                   "未获得", "已获得", "已精通", "未识别", "购物车", "取消")
+# 与上面标注文字对应（去掉空格/竖线后的紧凑形式），供 drop_overlay_labels 过滤
+OVERLAY_LABEL_TEXTS = {re.sub(r"[\s·|｜]", "", w) for w in UI_NOISE_WORDS}
 
 
 def _join_name_block(block):
@@ -162,11 +165,14 @@ def _join_name_block(block):
     ys = [l["box"][1] for l in block]
     x2 = [l["box"][0] + l["box"][2] for l in block]
     y2 = [l["box"][1] + l["box"][3] for l in block]
-    return {
+    joined = {
         "text": "".join((l.get("text") or "").strip() for l in block),
         "score": min(float(l.get("score") or 0) for l in block),
         "box": (min(xs), min(ys), max(x2) - min(xs), max(y2) - min(ys)),
     }
+    if any(l.get("verify_conflict") for l in block):
+        joined["verify_conflict"] = True
+    return joined
 
 
 def card_blocks(lines, scale=1.0):
@@ -272,7 +278,6 @@ def _is_inventory_item(item):
 
 
 def strong_scan_unmatched_cells(image, lines, matcher, accept, ocr, max_cells=12, max_deep_cells=3):
-    # max_deep_cells 仅在未用深模型整屏识别时才需要
     """把拼起来仍匹配不上图鉴的卡片格逐行放大强识别，修正长名断行/漏字/错字。
 
     先用 PP-OCRv6 small 快速重读；仍匹配不上、且装了 PP-OCRv5 server 深识别模型时，
@@ -289,9 +294,6 @@ def strong_scan_unmatched_cells(image, lines, matcher, accept, ocr, max_cells=12
     deep_available = False
     try:
         deep_available = bool(ocr.strong.deep_available())
-        # 主识别/单行识别已经直接在用 PP-OCRv5 server 时，不必再换同一模型重读一遍
-        if getattr(ocr, "uses_deep_primary", lambda: False)():
-            deep_available = False
     except Exception:
         deep_available = False
     deep_left = max_deep_cells if deep_available else 0
@@ -302,6 +304,9 @@ def strong_scan_unmatched_cells(image, lines, matcher, accept, ocr, max_cells=12
         # 匹配到圣装战甲成品部件但没有“设计”字样时不再算失败：
         # 游戏里确实存在铸造出来的成品部件，是否设计图由用户弹窗确认。
         return matcher.match_line(text, box, accept=accept) is not None
+
+    def needs_recheck(text, box):
+        return matcher.match_line(text, box, accept=accept) is None
 
     def read_cell(block, tier):
         parts, scores = [], []
@@ -338,7 +343,7 @@ def strong_scan_unmatched_cells(image, lines, matcher, accept, ocr, max_cells=12
         union = _join_name_block(block)
         if any(word in text for word in UI_NOISE_WORDS):
             continue
-        if matched_ok(text, union_box):
+        if not needs_recheck(text, union_box):
             continue
         tried += 1
         combined, scores = read_cell(block, "fast")
@@ -362,10 +367,6 @@ def strong_scan_unmatched_cells(image, lines, matcher, accept, ocr, max_cells=12
     return out
 
 
-# 程序标注层显示的标签文字：绝不能被截图识别进来，避免盖住/污染物品名称
-OVERLAY_LABEL_TEXTS = {"已精通", "已获得", "未获得", "未识别", "已收集", "未精通"}
-
-
 def drop_overlay_labels(lines):
     """丢弃恰好等于程序标注文字的 OCR 整行（标注层若被截进来时的兜底过滤）。"""
     out = []
@@ -375,6 +376,56 @@ def drop_overlay_labels(lines):
             continue
         out.append(line)
     return out
+
+
+def crop_dialog_block(image, box, pad=8, target_width=360, max_scale=2.5):
+    """裁出 OCR 框附近的截屏区块并放大，供核对弹窗让用户看清识别到的是什么。"""
+    if image is None or not box:
+        return None
+    try:
+        from PIL import Image
+        x, y, w, h = (float(v) for v in box)
+        left = int(max(0, x - pad))
+        top = int(max(0, y - pad))
+        right = int(min(image.width, x + w + pad))
+        bottom = int(min(image.height, y + h + pad))
+        if right - left < 4 or bottom - top < 4:
+            return None
+        crop = image.crop((left, top, right, bottom)).convert("RGB")
+        factor = target_width / float(max(1, crop.width))
+        factor = max(1.0, min(max_scale, factor, 180.0 / float(max(1, crop.height))))
+        if factor > 1.01:
+            crop = crop.resize((max(1, int(crop.width * factor)),
+                                max(1, int(crop.height * factor))), Image.LANCZOS)
+        return crop
+    except Exception:
+        return None
+
+
+def attach_row_crop(row, image, box=None):
+    """把识别框对应的截屏区块挂到结果行上（row["crop"]）。"""
+    if not isinstance(row, dict) or image is None:
+        return row
+    if row.get("crop") is not None:
+        return row
+    crop = crop_dialog_block(image, box or row.get("box"))
+    if crop is not None:
+        row["crop"] = crop
+    return row
+
+
+def attach_dialog_crops(conflicts, uncertain, image):
+    """给待确认的冲突候选 / 不确定结果附上对应截屏区块，弹窗里展示给用户分辨。"""
+    if image is None:
+        return
+    for conflict in conflicts or []:
+        fallback_box = conflict.get("box")
+        for cand in conflict.get("candidates") or []:
+            if isinstance(cand, dict):
+                attach_row_crop(cand, image, cand.get("box") or fallback_box)
+    for row in uncertain or []:
+        if isinstance(row, dict):
+            attach_row_crop(row, image)
 
 
 def sort_screen_rows(rows):
@@ -672,11 +723,14 @@ def parse_inventory(lines, matcher):
         via = "仓库数量" if best else "仓库（单个不显示数字）"
         if extra_via:
             via = f"{extra_via} · {via}"
+        need_confirm = bool(line.get("verify_conflict"))
+        match_method = "模糊" if need_confirm else getattr(match, "method", "")
+        match_score = min(float(getattr(match, "score", 0.0) or 0.0), 0.85) if need_confirm \
+            else getattr(match, "score", 0.0)
         if is_relic:
             # 遗物等级等所有遗物卡片收齐后一对一归属，避免抢到旁边卡片的等级文字
             relic_rows.append({"item": item, "quantity": quantity, "box": box, "via": via,
-                               "match_method": getattr(match, "method", ""),
-                               "match_score": getattr(match, "score", 0.0)})
+                               "match_method": match_method, "match_score": match_score})
             continue
         # 同一赋能可能同时有多张不同等级的卡片，分开保留
         key = f"{item_id}@{int(x)}_{int(y)}" if is_arcane else item_id
@@ -690,8 +744,8 @@ def parse_inventory(lines, matcher):
             "quantity": quantity,
             "box": box,
             "via": via,
-            "match_method": getattr(match, "method", ""),
-            "match_score": getattr(match, "score", 0.0),
+            "match_method": match_method,
+            "match_score": match_score,
         }
         if is_arcane:
             # 等级由卡片上的 5 个点在后处理里识别（arcane_rank.fill_arcane_ranks）

@@ -29,6 +29,14 @@ def main():
     root.geometry("1320x840")
     root.minsize(1100, 700)
     root.configure(bg="#0f131b")
+
+    def _tk_callback_error(exc, val, tb):
+        try:
+            logutil.log("Tk 回调异常：" + "".join(traceback.format_exception(exc, val, tb)))
+        except Exception:
+            pass
+
+    root.report_callback_exception = _tk_callback_error
     try:
         App(root)
     except Exception as exc:

@@ -14,6 +14,20 @@ NOISE_RE = re.compile(r"^[x×]?\s*\d+[\s,.]?\d*$", re.IGNORECASE)
 PART_SUFFIXES = ("设计图", "蓝图", "头部神经光元", "机体", "系统", "枪管", "枪机", "枪托",
                  "握柄", "刀刃", "连接器", "弓臂", "弓弦", "上弓臂", "下弓臂", "总图")
 
+# 遗物代号 OCR 常见形近：字母 O/I/Z/S/G/B 被认成数字 0/1/2/5/6/8（如“中纪 O3”读成“中纪 03”）。
+# 比对前把数字还原成字母，两边用同一套规则生成规范键，既能认出错字又不会误配到别的遗物。
+_RELIC_NAME_RE = re.compile(r"^(古纪|前纪|中纪|后纪|安魂)([0-9a-z]+)(遗物)$")
+_RELIC_DIGIT_MAP = str.maketrans({"0": "o", "1": "i", "2": "z", "5": "s", "6": "g", "8": "b"})
+
+
+def relic_canonical_key(text):
+    """把“中纪 O3 遗物 / 中纪 03 遗物”归一到同一个遗物规范键。"""
+    key = normalize(text)
+    m = _RELIC_NAME_RE.match(key)
+    if not m:
+        return None
+    return m.group(1) + m.group(2).translate(_RELIC_DIGIT_MAP) + m.group(3)
+
 
 def _suffix_only(text):
     """判断一行文字是否只是部件后缀（设计图 / 机体 / 头部神经光元…）。"""
@@ -180,6 +194,7 @@ class Matcher:
         self._by_len = {}
         self._by_first = {}
         self._by_prefix3 = {}
+        self._relic_alias = {}
         self._build()
 
     def _build(self):
@@ -191,6 +206,10 @@ class Matcher:
                 self._by_len.setdefault(len(key), []).append(item)
                 self._by_first.setdefault(key[0], []).append((key, item))
                 self._by_prefix3.setdefault(key[:3], []).append((key, item))
+            if item.get("cat") == "遗物":
+                relic_key = relic_canonical_key(item.get("zh") or "")
+                if relic_key and relic_key not in self._relic_alias:
+                    self._relic_alias[relic_key] = item
 
     @staticmethod
     def _clean(text):
@@ -263,6 +282,13 @@ class Matcher:
             return Match(hits[0], 1.0, "精确", raw, box)
         if len(key) < 2:
             return None
+
+        # 遗物代号形近还原：中纪 03 遗物 → 中纪 O3 遗物（按规范键精确命中，不猜别的遗物）
+        relic_key = relic_canonical_key(raw)
+        if relic_key:
+            item = self._relic_alias.get(relic_key)
+            if item is not None and self._ok(item, wants_blueprint, accept, raw):
+                return Match(item, 0.99, "精确", raw, box)
 
         # 2. 包含/前缀组合匹配：取重叠字符数最长的条目
         best = None
